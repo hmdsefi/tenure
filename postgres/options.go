@@ -116,3 +116,22 @@ func WithLogger(l *slog.Logger) Option {
 		return nil
 	}}
 }
+
+// FenceOption configures a call of Fence or Check. The zero value changes nothing.
+type FenceOption struct {
+	apply func(c *fenceConfig)
+}
+
+// UseShardTable makes Fence and Check use the shard's own record in tenure_shards, the one a
+// Store of group keeps, as the fence, in place of a row of tenure_fences. Acquire already raised
+// that record's term, so Fence raises nothing: both Fence and Check share-lock the record and
+// fail unless it holds the shard's term, and a takeover by another holder waits until the
+// transaction ends. Use it when the shard's state is in the same database as the group's
+// records. group must be a valid group name. When several UseShardTable options are passed, the
+// last one counts.
+func UseShardTable(group string) FenceOption {
+	return FenceOption{apply: func(c *fenceConfig) {
+		c.shardTable = true
+		c.group = group
+	}}
+}
