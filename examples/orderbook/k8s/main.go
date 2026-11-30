@@ -33,7 +33,8 @@
 // through the orderbook's Service instead of watching the Leases each; it is for clients inside
 // the cluster only, as is the whole Service. On SIGTERM
 // the program drains the node for up to 25 s and closes it for up to 3 s, so that its shards
-// move to the other pods before the pod ends, and exits 0. The program has no mode that runs
+// move to the other pods before the pod ends, keeps answering for up to 2 s more, closing each
+// connection after its answer rather than under a client that is sending on it, and exits 0. The program has no mode that runs
 // outside a cluster: its unit tests start it against a fake Kubernetes API, and the test of the
 // whole deployment runs on kind.
 package main
@@ -83,6 +84,12 @@ const (
 	// shutdownTimeout bounds the wait for requests in flight after the node is closed. With the
 	// drain and the close it makes 29 s, inside the pod's 30 s of termination grace.
 	shutdownTimeout = time.Second
+
+	// lingerTimeout is how long the pod keeps answering once its node is closed, before the
+	// shutdown of the HTTP server closes the connections left idle. It comes out of the time the
+	// drain and the close did not use, so the stop still fits in drainTimeout, closeTimeout and
+	// shutdownTimeout.
+	lingerTimeout = 2 * time.Second
 
 	// httpTimeout bounds one call to the journal service.
 	httpTimeout = 5 * time.Second
@@ -178,10 +185,16 @@ func run(ctx context.Context, env func(string) string, readFile func(string) ([]
 // node. Until Start returns, every path answers 503, /healthz too, which keeps the pod out of
 // the Service.
 func serve(ctx context.Context, cfg config, client kubernetes.Interface, ln net.Listener) error {
+	return serveStopping(ctx, cfg, client, ln, stopNode)
+}
+
+// serveStopping is serve with stop as the way it hands the node's shards over and closes it.
+func serveStopping(ctx context.Context, cfg config, client kubernetes.Interface, ln net.Listener, stop func(*tenure.Node)) error {
 	ob := orderbook.New(orderbook.NewHTTPJournal(cfg.journal, &http.Client{Timeout: httpTimeout}))
 
 	var node atomic.Pointer[http.Handler]
-	srv := &http.Server{Handler: front(&node), ReadHeaderTimeout: 10 * time.Second}
+	var stopping atomic.Bool
+	srv := &http.Server{Handler: front(&node, &stopping), ReadHeaderTimeout: 10 * time.Second}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve(ln) }()
 
@@ -207,16 +220,31 @@ func serve(ctx context.Context, cfg config, client kubernetes.Interface, ln net.
 
 	select {
 	case err := <-serveErr:
-		stopNode(n)
+		stop(n)
 		return err
 	case <-ctx.Done():
 	}
 
 	// Close each kept-alive connection after its next answer from now on, rather than all of
-	// them at the Shutdown below: a client that reuses an idle connection just as the server
-	// closes it loses its request's answer.
-	srv.SetKeepAlivesEnabled(false)
-	stopNode(n)
+	// them at once: a client that reuses an idle connection just as the server closes it loses
+	// its request's answer, and sends it again. srv.SetKeepAlivesEnabled(false) would close every
+	// idle connection right here, while the clients still send orders to this pod, through the
+	// Service too, whose kept-alive connections stay on this pod. The answers say Connection:
+	// close instead. Once the node is closed, the pod keeps answering, with 503 and
+	// Tenure-Unprocessed, for lingerTimeout, while the routers and the Service stop sending
+	// here; the Shutdown below then closes the connections left idle.
+	stopAt := time.Now()
+	stopping.Store(true)
+	stop(n)
+	if d := min(lingerTimeout, time.Until(stopAt.Add(drainTimeout+closeTimeout))); d > 0 {
+		t := time.NewTimer(d)
+		select {
+		case <-t.C:
+		case err := <-serveErr:
+			t.Stop()
+			return err
+		}
+	}
 	sd, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(sd); err != nil {
@@ -233,8 +261,13 @@ func serve(ctx context.Context, cfg config, client kubernetes.Interface, ln net.
 // front is the pod's handler: until node holds the node's handler every path answers 503 with
 // Tenure-Unprocessed, /healthz too, since nothing has served the request and a client may send
 // it again, to any member; then /healthz answers 200 and every other path goes to the node.
-func front(node *atomic.Pointer[http.Handler]) http.Handler {
+// Once stopping is set, every answer says Connection: close, so that the server closes each
+// connection after its next answer.
+func front(node *atomic.Pointer[http.Handler], stopping *atomic.Bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stopping.Load() {
+			w.Header().Set("Connection", "close")
+		}
 		h := node.Load()
 		switch {
 		case h == nil:
