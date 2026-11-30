@@ -31,6 +31,11 @@ jobs:
         with:
           version: v2.14.0
           working-directory: k8s
+      - name: golangci-lint (postgres)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          working-directory: postgres
       - name: golangci-lint (examples)
         uses: golangci/golangci-lint-action@v9
         with:
@@ -356,6 +361,54 @@ jobs:
             /^ *--- SKIP: / && !allowed[$3] { print "unexpected skip: " $0; bad = 1 }
             END { exit bad }
           ' "$RUNNER_TEMP/k8s-test.log"
+
+  postgres:
+    name: postgres ${{ matrix.postgres }} on a container
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['14.24', '18.6']
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: postgres/go.mod
+          cache-dependency-path: postgres/go.sum
+      - name: start PostgreSQL ${{ matrix.postgres }}
+        env:
+          POSTGRES_VERSION: ${{ matrix.postgres }}
+        run: |
+          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=tenure -e POSTGRES_DB=tenure "postgres:$POSTGRES_VERSION"
+          timeout 120 sh -c 'until docker exec postgres pg_isready -h 127.0.0.1 -U postgres -d tenure; do sleep 1; done'
+      - name: test the postgres module on PostgreSQL ${{ matrix.postgres }}
+        env:
+          TENURE_TEST_EXTERNAL: '1'
+          TENURE_TEST_POSTGRES: 'postgres://postgres:tenure@127.0.0.1:5432/tenure?sslmode=disable'
+        run: |
+          set -o pipefail
+          go -C postgres test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/postgres-test.log"
+      - name: no postgres test skipped
+        # The only skips allowed are the storetest cases that need Advance or SetWall, which a
+        # real server's clock cannot offer, or tenure.Watcher, which the Store does not implement,
+        # and membershiptest's Propagation/Estimate, as Members does not estimate.
+        # go test -v names the test before each line it logs, so a skip message belongs to the
+        # last test named.
+        run: |
+          awk '
+            /^ *=== (RUN|NAME|CONT|PAUSE) / { current = $3 }
+            /: storetest: fixture has no (Advance|SetWall)$/ { allowed[current] = 1 }
+            /: storetest: store does not implement tenure\.Watcher$/ { allowed[current] = 1 }
+            /: membershiptest: membership does not implement tenure\.PropagationEstimator$/ { allowed[current] = 1 }
+            /^ *--- SKIP: / && !allowed[$3] { print "unexpected skip: " $0; bad = 1 }
+            END { exit bad }
+          ' "$RUNNER_TEMP/postgres-test.log"
+      - name: server log after a failure
+        if: failure()
+        run: docker logs --tail 200 postgres || true
 
   examples-k8s:
     name: examples on kind
