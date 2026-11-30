@@ -5,6 +5,8 @@ package postgres
 
 import (
 	"database/sql"
+	"sync"
+	"time"
 
 	"github.com/hmdsefi/tenure"
 )
@@ -16,6 +18,16 @@ var _ tenure.NameChecker = (*Store)(nil)
 // Stores, in any number of processes, may share one group.
 type Store struct {
 	config
+
+	// now is the Store's monotonic clock, which paces GC only. Tests replace it.
+	now func() time.Time
+
+	// mu guards the fields below it.
+	mu sync.Mutex
+	// sessions holds what the Store knows of each holder's session (session.go).
+	sessions map[string]*session
+	// lastGC is when the Store last deleted expired session rows, zero before the first time.
+	lastGC time.Time
 }
 
 // NewStore returns a Store that keeps group in db, whose search_path must reach the tables of
@@ -23,7 +35,7 @@ type Store struct {
 // option is invalid, every method of the Store returns an error that describes the first of
 // these problems, in that order, with options in argument order.
 func NewStore(db *sql.DB, group string, opts ...Option) *Store {
-	return &Store{config: newConfig(db, group, opts)}
+	return &Store{config: newConfig(db, group, opts), now: time.Now, sessions: map[string]*session{}}
 }
 
 // CheckNames returns the Store's configuration error, if any. Otherwise it returns an error for
