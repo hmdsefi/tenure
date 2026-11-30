@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"sync"
@@ -138,9 +139,17 @@ func (c *Client) routed(fallback string) *http.Client {
 	return hc
 }
 
+// connectTimeout bounds each TCP connect of the default transport. A connect that nobody
+// answers, such as one to a Service whose endpoints are changing, where SYNs can go unanswered
+// for seconds, then fails as a dial error: the request never reached a server, so Post's
+// caller can send it again on a fresh connection instead of waiting out http.DefaultTransport's
+// 30 s for the one connect. Inside a cluster a connect takes well under a millisecond.
+const connectTimeout = 2 * time.Second
+
 // defaultBase returns what routehttp.Transport uses when its Base is nil: a clone of
-// http.DefaultTransport that keeps up to 256 idle connections per member and attempts HTTP/2.
-// The Client makes it itself because it wraps it to count sends.
+// http.DefaultTransport that keeps up to 256 idle connections per member and attempts HTTP/2,
+// except that each connect gives up after connectTimeout. The Client makes it itself because it
+// wraps it to count sends.
 func defaultBase() http.RoundTripper {
 	d, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -149,6 +158,7 @@ func defaultBase() http.RoundTripper {
 	b := d.Clone()
 	b.MaxIdleConnsPerHost = 256
 	b.ForceAttemptHTTP2 = true
+	b.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
 	return b
 }
 
