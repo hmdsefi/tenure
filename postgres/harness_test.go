@@ -78,9 +78,16 @@ func randomHex() string {
 // group returns a new group name, g<8 hex>.
 func group() string { return "g" + randomHex() }
 
-// maxOpenConns limits the connections of each *sql.DB a test opens, so that the parallel cases of
-// the conformance suites stay within the server's default of 100 connections.
-const maxOpenConns = 6
+// maxOpenConns limits the connections of each *sql.DB a test opens, and maxSchemas the test
+// schemas that exist at once, so that the parallel cases of the conformance suites stay within
+// the server's default of 100 connections. newDB waits for a free schema.
+const (
+	maxOpenConns = 4
+	maxSchemas   = 8
+)
+
+// schemas holds one token per test schema that exists.
+var schemas = make(chan struct{}, maxSchemas)
 
 // testDB is one test's schema on the server.
 type testDB struct {
@@ -97,31 +104,33 @@ type testDB struct {
 func newDB(t testing.TB) *testDB {
 	t.Helper()
 	base := postgresURL(t)
-	admin, err := sql.Open("pgx", base)
-	if err != nil {
-		t.Fatalf("open %s: %v", envPostgres, err)
+	select {
+	case schemas <- struct{}{}:
+	case <-t.Context().Done():
+		t.Fatal("no free test schema before the test ended")
 	}
-	t.Cleanup(func() { _ = admin.Close() })
+	t.Cleanup(func() { <-schemas })
 	d := &testDB{schema: "tenure_" + randomHex()}
-	if _, err := admin.ExecContext(t.Context(), "CREATE SCHEMA "+d.schema); err != nil {
-		t.Fatalf("create schema %s: %v", d.schema, err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := admin.ExecContext(ctx, "DROP SCHEMA "+d.schema+" CASCADE"); err != nil {
-			t.Errorf("drop schema %s: %v", d.schema, err)
-		}
-	})
+	var err error
 	if d.url, err = withSearchPath(base, d.schema); err != nil {
 		t.Fatal(err)
 	}
 	d.raw, err = sql.Open("pgx", d.url)
 	if err != nil {
-		t.Fatalf("open schema %s: %v", d.schema, err)
+		t.Fatalf("open %s: %v", envPostgres, err)
 	}
 	d.raw.SetMaxOpenConns(maxOpenConns)
 	t.Cleanup(func() { _ = d.raw.Close() })
+	if _, err := d.raw.ExecContext(t.Context(), "CREATE SCHEMA "+d.schema); err != nil {
+		t.Fatalf("create schema %s: %v", d.schema, err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := d.raw.ExecContext(ctx, "DROP SCHEMA "+d.schema+" CASCADE"); err != nil {
+			t.Errorf("drop schema %s: %v", d.schema, err)
+		}
+	})
 	d.exec(t, Schema())
 	return d
 }
