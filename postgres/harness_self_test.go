@@ -45,13 +45,13 @@ func (r *recordingTB) end(flag *bool, msg string) {
 	runtime.Goexit()
 }
 
-// TestATREP17PostgresHelper checks REP-400's helper (AT-REP-17): it skips without
-// TENURE_TEST_POSTGRES, fails without it when TENURE_TEST_EXTERNAL=1, fails on any other
+// TestATREP17PostgresHelper checks REP-400's helper (AT-REP-17): it skips without the server
+// variable, fails without it when TENURE_TEST_EXTERNAL=1, fails on any other
 // TENURE_TEST_EXTERNAL than empty, 0 or 1, and returns a set value.
 func TestATREP17PostgresHelper(t *testing.T) {
 	const (
-		skip    = "TENURE_TEST_POSTGRES is not set; this test needs a PostgreSQL server (see .github/CONTRIBUTING.md)"
-		missing = "TENURE_TEST_POSTGRES is not set and TENURE_TEST_EXTERNAL=1"
+		skip    = envPostgres + " is not set; this test needs a PostgreSQL server (see .github/CONTRIBUTING.md)"
+		missing = envPostgres + " is not set and TENURE_TEST_EXTERNAL=1"
 		invalid = `invalid TENURE_TEST_EXTERNAL="yes": want 0 or 1`
 		url     = "postgres://127.0.0.1:5432/tenure?sslmode=disable"
 	)

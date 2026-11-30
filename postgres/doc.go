@@ -42,6 +42,16 @@
 // and every Store of a group to use the same server: a failover to a replica whose clock differs
 // breaks it for the sessions open at the time.
 //
+// # Membership
+//
+// A Members that joined keeps its member record, the same JSON document the Kubernetes adapter
+// uses, in a row of tenure_members, separate from store sessions: Join knows the member ID but
+// not the holder, and a process that only routes publishes nothing. A heartbeat every RetryPeriod
+// of WithTiming's Timing keeps the row live for LeaseDuration by now() of the database. Watch
+// works with or without Join: it reads the group in one transaction every WithPollInterval while
+// a channel is open, and delivers a view only when the members or the slots differ from the
+// latest view. Member rows that expired long ago are deleted; see WithGC.
+//
 // # Configuration
 //
 // NewStore and NewMembers never fail and run no statement. Each records the first problem it
