@@ -339,6 +339,9 @@ func TestRefresher(t *testing.T) {
 			t.Errorf("%d posts, the latest with %d slots; want 3 posts, the latest with 3", len(ps), ps[len(ps)-1].Slots)
 		}
 
+		// A canceled ctx still asks for a read, which may finish before refreshWait looks at ctx:
+		// refreshWait then returns either. With the count valid again, that read's answer is nil.
+		st.script(3, nil)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		if _, err := r.refreshWait(ctx); err != nil && !errors.Is(err, context.Canceled) {
