@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 
@@ -2374,4 +2375,43 @@ func TestK8S330AcquireRaces(t *testing.T) {
 			t.Errorf("updates %v, want 3", got)
 		}
 	})
+}
+
+// TestK8S350HoldingsNotesCache checks that Holdings notes the records it lists in the cache: a
+// release written through another client, which Holdings shows while the informer has not
+// delivered it, leaves the shard free for Acquire, which decides on the cache, instead of held by
+// the holder the cache still names. The informer's watch here delivers nothing, as a lagging one
+// has not yet.
+func TestK8S350HoldingsNotesCache(t *testing.T) {
+	ctx := t.Context()
+	client := newFake()
+	client.PrependWatchReactor(resourceLeases, func(k8stesting.Action) (bool, watch.Interface, error) {
+		return true, watch.NewRaceFreeFake(), nil
+	})
+	a := New(client, "default", "g", WithTiming(T))
+	t.Cleanup(func() { waitStopped(t, a) })
+	closeAtEnd(t, a, "pod-0/1", "pod-1/1")
+	mustKeepAlive(t, a, "pod-0/1")
+	mustKeepAlive(t, a, "pod-1/1")
+	t1 := mustAcquire(t, a, "pod-1/1", "markets", 0)
+
+	// Another client releases the record, as a peer Adapter's Release does.
+	name := shardName("g", "markets", 0)
+	l, err := client.CoordinationV1().Leases("default").Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get %s: %v", name, err)
+	}
+	l.Spec.HolderIdentity = nil
+	delete(l.Annotations, annotationSession)
+	if _, err := client.CoordinationV1().Leases("default").Update(ctx, l, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update %s: %v", name, err)
+	}
+
+	hs, err := a.Holdings(ctx, "markets")
+	if err != nil || len(hs) != 1 || hs[0].Holder != "" || hs[0].Term != t1 {
+		t.Fatalf("Holdings(markets) = %+v, %v; want the record of shard 0 with no holder at term %d", hs, err, t1)
+	}
+	if term, err := a.Acquire(ctx, "pod-0/1", "markets", 0); err != nil || term <= t1 {
+		t.Errorf("Acquire(pod-0/1, markets, 0) after Holdings showed it free = %d, %v; want a term above %d", term, err, t1)
+	}
 }
