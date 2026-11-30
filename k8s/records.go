@@ -575,6 +575,10 @@ func decideConfirm(cur *coordinationv1.Lease, group, holder, term string) (chang
 // server; nil when there are none. A record's Holder is the holder it names, whether or not that
 // holder's session is live, and a malformed term reads as 0. Leases without the group's shard
 // labels for space, and Leases whose names are not names of records of space, are left out.
+// Every record listed is noted in the running cache, as a GET's would be: once Holdings shows a
+// write, made through another client or Adapter, Acquire and Release decide on that state or a
+// newer one, not on an older state the informer has not replaced yet. A watch-only Adapter,
+// whose informer does not watch records, notes nothing.
 func (a *Adapter) Holdings(ctx context.Context, space string) ([]tenure.Holding, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -602,6 +606,9 @@ func (a *Adapter) Holdings(ctx context.Context, space string) ([]tenure.Holding,
 			return nil, err
 		}
 		if l != nil {
+			if !a.watchOnly {
+				a.noteRead(l)
+			}
 			out = append(out, holdingOf(space, shard, l, v))
 		}
 	}
