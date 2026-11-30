@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"io"
@@ -14,12 +15,14 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"k8s.io/client-go/kubernetes/fake"
 
+	"github.com/hmdsefi/tenure"
 	"github.com/hmdsefi/tenure/examples/internal/fencedb"
 	"github.com/hmdsefi/tenure/examples/internal/orderbook"
 	"github.com/hmdsefi/tenure/routehttp"
@@ -187,7 +190,8 @@ func TestServe(t *testing.T) {
 // answers 200 and the rest goes to the node's handler.
 func TestFrontStarting(t *testing.T) {
 	var node atomic.Pointer[http.Handler]
-	h := front(&node)
+	var stopping atomic.Bool
+	h := front(&node, &stopping)
 	for _, path := range []string{"/healthz", orderbook.OrdersPath} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader("{}")))
@@ -221,5 +225,139 @@ func TestStopFitsTerminationGrace(t *testing.T) {
 	grace, _ := strconv.Atoi(string(m[1]))
 	if stop := drainTimeout + closeTimeout + shutdownTimeout; stop >= time.Duration(grace)*time.Second {
 		t.Errorf("the stop takes up to %v, the pod's grace is %d s", stop, grace)
+	}
+}
+
+// TestStopKeepsIdleConnections checks that the stop leaves a client's idle kept-alive connection
+// open while the node drains, and for a while after it is closed: an order the client sends on it
+// then gets an answer, which says Connection: close, instead of finding the connection closed
+// under it with no answer at all.
+func TestStopKeepsIdleConnections(t *testing.T) {
+	svc := httptest.NewServer(orderbook.NewJournalHandler(fencedb.New()))
+	t.Cleanup(svc.Close)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{podName: "orderbook-0", podIP: "127.0.0.1", slots: 1, journal: svc.URL, namespace: "tenure-orderbook"}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// The drain waits for release, so the test acts while the node drains; stopped closes once
+	// the node is closed.
+	draining, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	defer once.Do(func() { close(release) })
+	done := make(chan error, 1)
+	go func() {
+		done <- serveStopping(ctx, cfg, fake.NewClientset(), ln, func(n *tenure.Node) {
+			close(draining)
+			<-release
+			stopNode(n)
+			close(stopped)
+		})
+	}()
+
+	// send writes a request on conn and reads its answer: its status, and whether it closes the
+	// connection.
+	send := func(conn net.Conn, rd *bufio.Reader, method, body string) (int, bool, error) {
+		req, err := http.NewRequestWithContext(t.Context(), method, "http://"+ln.Addr().String()+orderbook.OrdersPath, strings.NewReader(body))
+		if err != nil {
+			return 0, false, err
+		}
+		if body == "" {
+			req.URL.Path = "/healthz"
+		} else {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			return 0, false, err
+		}
+		if err := req.Write(conn); err != nil {
+			return 0, false, err
+		}
+		resp, err := http.ReadResponse(rd, req)
+		if err != nil {
+			return 0, false, err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.Close, nil
+	}
+	// keepAlive opens a connection and leaves it idle after one answer that keeps it alive.
+	var d net.Dialer
+	keepAlive := func() (net.Conn, *bufio.Reader) {
+		conn, err := d.DialContext(t.Context(), "tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		rd := bufio.NewReader(conn)
+		status, closes, err := send(conn, rd, http.MethodGet, "")
+		if err != nil || status != http.StatusOK || closes {
+			t.Fatalf("GET /healthz before the stop = %d, closes %v, %v; want 200 keeping the connection alive", status, closes, err)
+		}
+		return conn, rd
+	}
+	conn, err := d.DialContext(t.Context(), "tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	rd := bufio.NewReader(conn)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		status, closes, err := send(conn, rd, http.MethodGet, "")
+		if err != nil {
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		if closes {
+			t.Fatal("GET /healthz before the stop closed the connection, want it kept alive")
+		}
+		if status == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("/healthz never answered 200")
+		}
+	}
+
+	// The connection is idle now, and so is a second one. Stop the pod, as SIGTERM does, and send
+	// an order on the first while the node drains, and one on the second once it is closed.
+	late, lateRd := keepAlive()
+	cancel()
+	select {
+	case <-draining:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop did not start the drain")
+	}
+	status, closes, err := send(conn, rd, http.MethodPost, `{"id":"o1","market":"mkt-00","side":"buy","price":100,"qty":1}`)
+	if err != nil {
+		t.Fatalf("an order on an idle connection while the node drains: %v, want an answer", err)
+	}
+	if !closes {
+		t.Errorf("the answer while the node drains (%d) keeps the connection alive, want Connection: close", status)
+	}
+
+	once.Do(func() { close(release) })
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the node did not close")
+	}
+	status, closes, err = send(late, lateRd, http.MethodPost, `{"id":"o2","market":"mkt-00","side":"buy","price":100,"qty":1}`)
+	if err != nil {
+		t.Fatalf("an order on an idle connection once the node is closed: %v, want an answer", err)
+	}
+	if status != http.StatusServiceUnavailable || !closes {
+		t.Errorf("the answer once the node is closed: %d, closes %v; want 503 with Connection: close", status, closes)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve returned %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("serve did not return after its context ended")
 	}
 }
