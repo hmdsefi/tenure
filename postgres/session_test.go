@@ -356,7 +356,8 @@ func TestCloseSessionEndsHolder(t *testing.T) {
 	keepAlive(t, fresh, "c/2", T)
 }
 
-// TestATPGS13GC checks PGS-240 for session rows: after a successful KeepAlive, at most once per
+// TestATPGS13GC checks PGS-240 for session rows, and for member rows in its members/ subtests
+// (see gcMemberRows): after a successful KeepAlive, at most once per
 // GC interval of the Store's clock, the Store deletes the group's rows that expired more than the
 // interval and more than their own lease duration ago; GC off deletes nothing. The acceptance
 // test's steps were written from the issue's text: the original text is unavailable.
@@ -439,4 +440,5 @@ func TestATPGS13GC(t *testing.T) {
 			}
 		})
 	}
+	gcMemberRows(t, d)
 }
