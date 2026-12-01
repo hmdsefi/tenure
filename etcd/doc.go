@@ -45,6 +45,18 @@
 // change of leader only extends leases, as the new leader renews every lease, and stepping the
 // wall clock of a member or of an etcd server changes nothing.
 //
+// # Shard records
+//
+// A shard record is two keys: a holder key, attached to the holder's session lease, and a term
+// key with no lease, which holds the term and the holder of the latest grant until a Release or
+// a CloseSession clears the holder. Acquire refuses the shard while a holder key names another
+// holder, and grants it in a transaction that fails when either key changed since Acquire read
+// it, so of racing grants at most one commits. A lease's expiry deletes the holder key alone: the
+// record goes on naming its holder, at the same Version, while any live holder may take it. etcd
+// deletes an expired lease's keys up to half a second after the lease ends, so an Acquire that
+// finds the holder key of a lease with under a second left reads again for up to two seconds.
+// Versions are etcd revisions: a record's Version is the revision of its latest write.
+//
 // # Membership
 //
 // A Members that joined keeps its member record, the same JSON document the Kubernetes adapter
