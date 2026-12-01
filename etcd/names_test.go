@@ -4,6 +4,8 @@
 package etcd
 
 import (
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -82,6 +84,26 @@ func TestATETC01Construction(t *testing.T) {
 	}
 	if n := rec.count(); n != 0 {
 		t.Errorf("the constructors and CheckNames sent %d requests, want 0: %v", n, rec.names())
+	}
+}
+
+// TestOptions checks what the options set: the default Timing is core.DefaultTiming and WithTiming
+// replaces it; the default logger and WithLogger(nil) discard, and WithLogger sets the logger
+// it is given; a later valid option replaces an earlier one.
+func TestOptions(t *testing.T) {
+	c := offlineClient(&recorder{})
+	timing := core.Timing{LeaseDuration: 3 * time.Second, RenewDeadline: 2 * time.Second, RetryPeriod: 500 * time.Millisecond, SlotGrace: 3 * time.Second}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	if s := NewStore(c, "/t"); s.timing != core.DefaultTiming || s.logger == nil || s.logger.Handler() != slog.DiscardHandler {
+		t.Errorf("defaults: timing %+v, logger %v; want core.DefaultTiming and a discarding logger", s.timing, s.logger)
+	}
+	m := NewMembers(c, "/t", WithTiming(core.DefaultTiming), WithTiming(timing), WithLogger(logger))
+	if m.timing != timing || m.logger != logger {
+		t.Errorf("WithTiming, WithLogger: timing %+v, logger %v; want %+v and the logger passed", m.timing, m.logger, timing)
+	}
+	if s := NewStore(c, "/t", WithLogger(logger), WithLogger(nil)); s.logger == nil || s.logger.Handler() != slog.DiscardHandler {
+		t.Errorf("WithLogger(nil): logger %v, want a discarding logger", s.logger)
 	}
 }
 
