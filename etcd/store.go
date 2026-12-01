@@ -4,6 +4,9 @@
 package etcd
 
 import (
+	"sync"
+	"time"
+
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/hmdsefi/tenure"
@@ -16,6 +19,14 @@ var _ tenure.NameChecker = (*Store)(nil)
 // use, and any number of Stores, in any number of processes, may share one prefix.
 type Store struct {
 	config
+
+	// now is the Store's monotonic clock, which times sessions (session.go). Tests replace it.
+	now func() time.Time
+
+	// mu guards the fields below it. It is never held during a request.
+	mu sync.Mutex
+	// sessions holds what the Store knows of each holder's session (session.go).
+	sessions map[string]*session
 }
 
 // NewStore returns a Store that keeps the group whose keys begin with prefix followed by "/".
@@ -28,7 +39,7 @@ type Store struct {
 // prefixes of two groups in one etcd cluster must differ, and neither may begin with the other
 // followed by "/".
 func NewStore(client *clientv3.Client, prefix string, opts ...Option) *Store {
-	return &Store{config: newConfig(client, prefix, opts)}
+	return &Store{config: newConfig(client, prefix, opts), now: time.Now, sessions: map[string]*session{}}
 }
 
 // CheckNames returns the Store's configuration error, if any. Otherwise it returns an error for
