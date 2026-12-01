@@ -76,10 +76,12 @@ type Members struct {
 	// closed is set by Leave, for the Members' life; done is closed then.
 	closed bool
 	done   chan struct{}
-	// version is the Version of view, which hasView says exists.
+	// version is the Version of view, which hasView says exists. viewRev is the latest revision
+	// of the group's keys a view was made from.
 	version uint64
 	view    core.View
 	hasView bool
+	viewRev int64
 	// watches are the open Watch channels.
 	watches map[*viewWatch]struct{}
 	// loop is the running view loop, nil when none runs.
@@ -205,12 +207,19 @@ func (m *Members) revoke(ctx context.Context, id string, lease clientv3.LeaseID)
 
 // keep is the keeper of member id, whose key was put at revision rev with lease: it holds the
 // lease until it is lost, then puts the key again with a new lease, at once and then every
-// RetryPeriod until that succeeds, until r ends.
+// RetryPeriod until that succeeds, until r ends. A keep-alive stream that does not start counts
+// as a failed try: the next one waits a RetryPeriod, so the keeper never grants lease after
+// lease at once.
 func (m *Members) keep(r *run, id string, lease clientv3.LeaseID, rev int64) {
 	defer m.wg.Done()
 	key := memberKey(m.prefix, id)
 	for {
-		m.hold(r.ctx, key, lease, rev)
+		if err := m.hold(r.ctx, key, lease, rev); err != nil && r.ctx.Err() == nil {
+			m.logger.Warn("etcd: keeping the member's lease alive failed", "prefix", m.prefix, "id", id, "err", err)
+			if sleep(r.ctx, m.timing.RetryPeriod) != nil {
+				return
+			}
+		}
 		if r.ctx.Err() != nil {
 			return
 		}
@@ -232,22 +241,22 @@ func (m *Members) keep(r *run, id string, lease clientv3.LeaseID, rev int64) {
 
 // hold keeps lease alive with the client's keep-alive stream, and watches key from rev + 1,
 // until the stream ends, the key is deleted or ctx ends. A watch that fails is dropped, and the
-// stream alone decides.
-func (m *Members) hold(ctx context.Context, key string, lease clientv3.LeaseID, rev int64) {
+// stream alone decides. It returns the error of a keep-alive stream that does not start.
+func (m *Members) hold(ctx context.Context, key string, lease clientv3.LeaseID, rev int64) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	alive, err := m.lease().KeepAlive(ctx, lease)
 	if err != nil {
-		return
+		return err
 	}
 	wch := m.watcher().Watch(ctx, key, clientv3.WithRev(rev+1))
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return nil
 		case _, ok := <-alive:
 			if !ok {
-				return
+				return nil
 			}
 		case resp, ok := <-wch:
 			if !ok || resp.Err() != nil {
@@ -256,7 +265,7 @@ func (m *Members) hold(ctx context.Context, key string, lease clientv3.LeaseID, 
 			}
 			for _, ev := range resp.Events {
 				if ev.Type == clientv3.EventTypeDelete {
-					return
+					return nil
 				}
 			}
 		}
@@ -365,24 +374,26 @@ func (m *Members) Leave(ctx context.Context) error {
 	hasWatches := len(m.watches) > 0
 	m.mu.Unlock()
 
-	// The last view, without the member: read now, or else the latest one without it.
+	// The last view, without the member: read now, or else the latest one without it. Before
+	// Join, no view has the member: the channels just close.
 	var last core.View
-	if hasWatches {
+	var lastRev int64
+	if joined && hasWatches {
 		st, err := m.snapshot(ctx)
 		m.mu.Lock()
 		if err != nil {
 			m.logger.Warn("etcd: reading the group after Leave failed", "prefix", m.prefix, "err", err)
 			last = m.view
 		} else {
-			last = m.viewLocked(st)
+			last, lastRev = m.viewLocked(st), st.rev
 		}
 		m.mu.Unlock()
 		last = withoutMember(last, id)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if hasWatches {
-		m.publishLocked(last)
+	if joined && hasWatches {
+		m.publishLocked(last, lastRev)
 	}
 	for w := range m.watches {
 		delete(m.watches, w)
@@ -418,8 +429,12 @@ func (m *Members) Watch(ctx context.Context) (<-chan core.View, error) {
 		case m.closed:
 			m.mu.Unlock()
 			return nil, tenure.ErrClosed
+		case m.loop == nil && st != nil && st.rev < m.viewRev:
+			// A loop that stopped while this Watch read made a view from a later revision: the
+			// read is stale, so read again rather than send an older view as a newer one.
+			st = nil
 		case m.loop == nil && st != nil:
-			m.publishLocked(m.viewLocked(st))
+			m.publishLocked(m.viewLocked(st), st.rev)
 			m.loop = newRun()
 			m.wg.Add(1)
 			go m.follow(m.loop, st)
@@ -465,8 +480,10 @@ func (m *Members) unwatchAt(ctx context.Context, w *viewWatch) {
 
 // publishLocked makes v the latest view, with the next Version, when it differs from the latest
 // one in anything but Version, and puts it in every open channel, replacing a view not yet
-// received. The caller holds mu.
-func (m *Members) publishLocked(v core.View) {
+// received. rev is the revision of the group's keys v was made from, 0 when unknown. The caller
+// holds mu.
+func (m *Members) publishLocked(v core.View, rev int64) {
+	m.viewRev = max(m.viewRev, rev)
 	if m.hasView && sameView(m.view, v) {
 		return
 	}
@@ -555,7 +572,7 @@ func (m *Members) follow(r *run, st *viewState) {
 		}
 		m.mu.Lock()
 		if m.loop == r {
-			m.publishLocked(m.viewLocked(st))
+			m.publishLocked(m.viewLocked(st), st.rev)
 		}
 		m.mu.Unlock()
 	}
@@ -604,7 +621,7 @@ func (m *Members) followFrom(r *run, st *viewState) error {
 		}
 		m.mu.Lock()
 		if m.loop == r {
-			m.publishLocked(m.viewLocked(st))
+			m.publishLocked(m.viewLocked(st), st.rev)
 		}
 		m.mu.Unlock()
 	}

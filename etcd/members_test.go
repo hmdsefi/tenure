@@ -12,6 +12,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -701,5 +702,464 @@ func TestMembersArguments(t *testing.T) {
 	}
 	if n := rec.count(); n != 0 {
 		t.Errorf("%d requests sent, want 0", n)
+	}
+}
+
+// TestMembersViewSlots checks the slots of the views (ETC-520) on a server: a member's Slot is
+// the lowest slot below the count that one of its incarnations holds, else -1; slot keys at or
+// above the count are left out of the view; and changing the count drops them or brings them
+// back.
+func TestMembersViewSlots(t *testing.T) {
+	e := newEtcd(t)
+	a, _ := e.members(t)
+	b, _ := e.members(t)
+	join(t, a, "a")
+	join(t, b, "b")
+	e.put(t, slotsKey(e.prefix), "3")
+	for n, h := range map[int]string{2: "a/1", 1: "a/2", 3: "b/1", 9: "b/2"} {
+		e.put(t, slotKey(e.prefix, n), h)
+	}
+	ch, err := a.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		count   string
+		holders []string
+		slotA   int
+		slotB   int
+	}{
+		{"3", []string{"", "a/2", "a/1"}, 1, -1},
+		{"2", []string{"", "a/2"}, 1, -1},
+		{"1", []string{""}, -1, -1},
+		{"4", []string{"", "a/2", "a/1", "b/1"}, 1, 3},
+	} {
+		if step.count != "3" {
+			e.put(t, slotsKey(e.prefix), step.count)
+		}
+		v := waitView(t, ch, 3*time.Second, step.count+" slots", func(v core.View) bool { return v.Slots == len(step.holders) })
+		if err := v.Validate(); err != nil {
+			t.Errorf("count %s: %v", step.count, err)
+		}
+		if !slices.Equal(ids(v), []string{"a", "b"}) || !slices.Equal(v.SlotHolders, step.holders) ||
+			v.Members[0].Slot != step.slotA || v.Members[1].Slot != step.slotB {
+			t.Fatalf("count %s: view %v, holders %q, slots %d %d; want [a b], %q, %d %d", step.count, ids(v),
+				v.SlotHolders, v.Members[0].Slot, v.Members[1].Slot, step.holders, step.slotA, step.slotB)
+		}
+	}
+}
+
+// TestMembersRejoinRecord checks the record a rejoin puts (ETC-510): Draining as SetDraining
+// last set it, and the Meta Join copied, though the caller changed its map since; the key is
+// back at once, well within a RetryPeriod; and setting Draining again sends nothing.
+func TestMembersRejoinRecord(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	m, rec := e.members(t)
+	meta := map[string]string{"zone": "z"}
+	if err := m.Join(ctx, core.Member{ID: "a", Addr: "a:1", Meta: meta, Slot: -1}); err != nil {
+		t.Fatal(err)
+	}
+	meta["zone"] = "changed"
+	if err := m.SetDraining(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	if err := m.SetDraining(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	wantRequests(t, "SetDraining(true) again", rec)
+	want := encodeMember(core.Member{ID: "a", Addr: "a:1", Meta: map[string]string{"zone": "z"}, Draining: true})
+	key := memberKey(e.prefix, "a")
+	for _, step := range []string{"revoked lease", "deleted key"} {
+		old := memberLease(m)
+		var err error
+		start := time.Now()
+		if step == "revoked lease" {
+			_, err = e.raw.Revoke(ctx, old)
+		} else {
+			_, err = e.raw.Delete(ctx, key)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			kv := e.get(t, key)
+			if kv != nil && clientv3.LeaseID(kv.Lease) != old {
+				if string(kv.Value) != want {
+					t.Fatalf("%s: member key %s, want %s", step, kv.Value, want)
+				}
+				break
+			}
+			if time.Since(start) > T.RetryPeriod {
+				t.Fatalf("%s: the member key is not back on a new lease after %v", step, T.RetryPeriod)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+// TestMembersViewLoop checks the view loop's life (ETC-520) on a server: its two watches require
+// a leader; after a watch fails, it waits a RetryPeriod, reads the group again and goes on
+// following it, with no new view when nothing changed; it stops, canceling its watches, when the
+// last open channel closes, and not before; and the next Watch reads the group again and starts
+// a new loop, whose first view keeps the Version when nothing changed.
+func TestMembersViewLoop(t *testing.T) {
+	e := newEtcd(t)
+	logs := &logRecorder{}
+	m, rec := e.members(t, WithLogger(slog.New(logs)))
+	join(t, m, "a")
+
+	type watch struct {
+		key string
+		ctx context.Context
+	}
+	watches := make(chan watch, 16)
+	var failed atomic.Bool
+	failedAt := make(chan time.Time, 1)
+	rec.watchWith(func(inner clientv3.Watcher, ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+		if key == memberKey(e.prefix, "a") {
+			return inner.Watch(ctx, key, opts...) // the keeper's
+		}
+		watches <- watch{key, ctx}
+		if key == memberPrefix(e.prefix) && failed.CompareAndSwap(false, true) {
+			failedAt <- time.Now()
+			wch := make(chan clientv3.WatchResponse, 1)
+			wch <- clientv3.WatchResponse{Canceled: true}
+			return wch
+		}
+		return inner.Watch(ctx, key, opts...)
+	})
+	snapshots := make(chan time.Time, 8)
+	rec.onRequest(func(r request) {
+		if r.name == "KV.Txn" {
+			select {
+			case snapshots <- time.Now():
+			default:
+			}
+		}
+	})
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	ch1, err := m.Watch(ctx1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-snapshots // Watch's own
+	first := waitView(t, ch1, time.Second, "a", func(v core.View) bool { return slices.Equal(ids(v), []string{"a"}) })
+
+	// The first watch of P/member/ fails: a new snapshot follows a RetryPeriod later, and new
+	// watches; nothing changed, so no view.
+	at := <-failedAt
+	select {
+	case s := <-snapshots:
+		if d := s.Sub(at); d < T.RetryPeriod {
+			t.Errorf("the group was read again %v after the watch failed, want a RetryPeriod (%v) or more", d, T.RetryPeriod)
+		}
+	case <-time.After(watchWait):
+		t.Fatal("the group was not read again after the watch failed")
+	}
+	noView(t, ch1, T.RetryPeriod, "after the group was read again")
+	if w := logs.warnings(); len(w) != 1 || !strings.HasPrefix(w[0], "etcd: watching the group failed") {
+		t.Errorf("warnings %q, want one etcd: watching the group failed", w)
+	}
+	var loop []watch
+	for range 4 {
+		select {
+		case w := <-watches:
+			loop = append(loop, w)
+		case <-time.After(watchWait):
+			t.Fatalf("%d watches of the view loop, want 4", len(loop))
+		}
+	}
+	for i, w := range loop {
+		want := []string{memberPrefix(e.prefix), e.prefix + "/slot"}[i%2]
+		if w.key != want || !requiresLeader(w.ctx) {
+			t.Errorf("watch %d of %q (requires a leader: %v), want %q requiring a leader", i, w.key, requiresLeader(w.ctx), want)
+		}
+	}
+
+	// The loop follows the group again.
+	b, _ := e.members(t)
+	join(t, b, "b")
+	v := waitView(t, ch1, 3*time.Second, "a and b", func(v core.View) bool { return slices.Equal(ids(v), []string{"a", "b"}) })
+	if v.Version != first.Version+1 {
+		t.Errorf("view %d after view %d, want the next Version", v.Version, first.Version)
+	}
+
+	// A second channel shares the loop; the loop stops once both are closed.
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	defer cancel2()
+	ch2, err := m.Watch(ctx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := <-ch2; got.Version != v.Version {
+		t.Errorf("second channel's first view %d, want the current one, %d", got.Version, v.Version)
+	}
+	cancel1()
+	for range ch1 {
+	}
+	time.Sleep(100 * time.Millisecond)
+	for _, w := range loop[2:] {
+		if w.ctx.Err() != nil {
+			t.Fatal("the view loop stopped while a channel is open")
+		}
+	}
+	cancel2()
+	for range ch2 {
+	}
+	for _, w := range loop[2:] {
+		wantDone(t, "last channel closed", w.ctx)
+	}
+
+	// A new Watch reads the group again; nothing changed, so its view keeps the Version.
+	rec.reset()
+	ch3, err := m.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := <-ch3; got.Version != v.Version || !slices.Equal(ids(got), []string{"a", "b"}) {
+		t.Errorf("view %d %v after the loop restarted, want view %d [a b]", got.Version, ids(got), v.Version)
+	}
+	waitWatches(t, rec, 2)
+	wantRequests(t, "Watch after the loop stopped", rec, "KV.Txn", "Watcher.Watch", "Watcher.Watch")
+}
+
+// TestMembersLeaveWaits checks that no goroutine of a Members outlives Leave (ETC-540), and that
+// Leave before Join sends no request though a channel is open: a view loop held inside a read
+// when Leave starts has returned when Leave does, and the channel closes.
+func TestMembersLeaveWaits(t *testing.T) {
+	e := newEtcd(t)
+	m, rec := e.members(t)
+	// The view loop's first watch of P/member/ is one the test ends.
+	end := make(chan clientv3.WatchResponse)
+	var faked atomic.Bool
+	rec.watchWith(func(inner clientv3.Watcher, ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
+		if key == memberPrefix(e.prefix) && faked.CompareAndSwap(false, true) {
+			return end
+		}
+		return inner.Watch(ctx, key, opts...)
+	})
+	ch, err := m.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-ch
+	// The loop reads the group again a RetryPeriod after its watch ends; that read is held for
+	// 300 ms, whatever its context.
+	var held atomic.Bool
+	reading, done := make(chan struct{}), make(chan struct{})
+	rec.onRequest(func(r request) {
+		if r.name == "KV.Txn" && held.CompareAndSwap(false, true) {
+			close(reading)
+			time.Sleep(300 * time.Millisecond)
+			close(done)
+		}
+	})
+	close(end)
+	select {
+	case <-reading:
+	case <-time.After(watchWait):
+		t.Fatal("the view loop did not read the group again after its watch ended")
+	}
+	rec.reset()
+	if err := m.Leave(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	default:
+		t.Error("Leave returned while the view loop was still reading")
+	}
+	wantRequests(t, "Leave before Join", rec)
+	if v, open := <-ch; open {
+		t.Errorf("view %d after Leave before Join, want the channel closed", v.Version)
+	}
+}
+
+// gateKV is a KV whose first transaction, once armed, signals committed after it commits and
+// then waits for release before it returns.
+type gateKV struct {
+	clientv3.KV
+	armed     atomic.Bool
+	committed chan struct{}
+	release   chan struct{}
+}
+
+func (k *gateKV) Txn(ctx context.Context) clientv3.Txn {
+	return &gateTxn{Txn: k.KV.Txn(ctx), k: k}
+}
+
+// gateTxn is a transaction of a gateKV.
+type gateTxn struct {
+	clientv3.Txn
+	k *gateKV
+}
+
+func (t *gateTxn) If(cs ...clientv3.Cmp) clientv3.Txn   { t.Txn = t.Txn.If(cs...); return t }
+func (t *gateTxn) Then(ops ...clientv3.Op) clientv3.Txn { t.Txn = t.Txn.Then(ops...); return t }
+func (t *gateTxn) Else(ops ...clientv3.Op) clientv3.Txn { t.Txn = t.Txn.Else(ops...); return t }
+
+func (t *gateTxn) Commit() (*clientv3.TxnResponse, error) {
+	resp, err := t.Txn.Commit()
+	if t.k.armed.CompareAndSwap(true, false) {
+		close(t.k.committed)
+		<-t.k.release
+	}
+	return resp, err
+}
+
+// TestMembersWatchStaleRead checks that a Watch whose read is older than a view the Members made
+// meanwhile reads again (ETC-520): a Watch reads the group; before its read returns, a member
+// joins, another Watch sees it and closes, stopping the view loop; the first Watch's view then
+// lists the member, with the same Version.
+func TestMembersWatchStaleRead(t *testing.T) {
+	e := newEtcd(t)
+	c, _ := e.client(t)
+	gate := &gateKV{KV: c.KV, committed: make(chan struct{}), release: make(chan struct{})}
+	c.KV = gate
+	m := NewMembers(c, e.prefix, WithTiming(T))
+	t.Cleanup(func() { leaveAtEnd(t, m) })
+
+	gate.armed.Store(true)
+	type result struct {
+		ch  <-chan core.View
+		err error
+	}
+	first := make(chan result, 1)
+	go func() {
+		ch, err := m.Watch(t.Context())
+		first <- result{ch, err}
+	}()
+	select {
+	case <-gate.committed:
+	case <-time.After(watchWait):
+		t.Fatal("the first Watch did not read the group")
+	}
+	b, _ := e.members(t)
+	join(t, b, "b")
+	ctx, cancel := context.WithCancel(t.Context())
+	other, err := m.Watch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := <-other
+	if !slices.Equal(ids(seen), []string{"b"}) {
+		t.Fatalf("second Watch's view %v, want [b]", ids(seen))
+	}
+	cancel()
+	for range other {
+	}
+	close(gate.release)
+	r := <-first
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if v := <-r.ch; !slices.Equal(ids(v), []string{"b"}) || v.Version != seen.Version {
+		t.Errorf("first Watch's view %d %v, want view %d [b]", v.Version, ids(v), seen.Version)
+	}
+}
+
+// TestMembersKeepAliveFails checks that a keep-alive stream that does not start counts as a failed
+// try (ETC-510): the Members logs it at Warn and tries again a RetryPeriod later, rather than
+// granting lease after lease at once; once the stream starts, the key stays.
+func TestMembersKeepAliveFails(t *testing.T) {
+	e := newEtcd(t)
+	logs := &logRecorder{}
+	m, rec := e.members(t, WithLogger(slog.New(logs)))
+	rec.failWith(func(r request) error {
+		if r.name == "Lease.KeepAlive" {
+			return errFake
+		}
+		return nil
+	})
+	join(t, m, "a")
+	time.Sleep(2*T.RetryPeriod + T.RetryPeriod/2)
+	rec.failWith(nil)
+	grants := 0
+	for _, name := range rec.names() {
+		if name == "Lease.Grant" {
+			grants++
+		}
+	}
+	if grants < 2 || grants > 4 {
+		t.Errorf("%d leases granted in 2.5 RetryPeriods of failing keep-alives, want Join's and one per RetryPeriod (3)", grants)
+	}
+	w := logs.warnings()
+	if len(w) < 2 {
+		t.Errorf("warnings %q, want one per failed keep-alive", w)
+	}
+	for _, s := range w {
+		if s != "etcd: keeping the member's lease alive failed: fake" {
+			t.Fatalf("warnings %q, want only etcd: keeping the member's lease alive failed: fake", w)
+		}
+	}
+	time.Sleep(T.LeaseDuration + T.RetryPeriod)
+	if kv := e.get(t, memberKey(e.prefix, "a")); kv == nil || clientv3.LeaseID(kv.Lease) != memberLease(m) {
+		t.Fatalf("member key %v once keep-alives work, want it on lease %016x", kv, int64(memberLease(m)))
+	}
+}
+
+// TestMembersViewMeta checks that the views compare Meta by content (ETC-520): a member record
+// put again with the same Meta makes no view, and one with another Meta makes the next.
+func TestMembersViewMeta(t *testing.T) {
+	e := newEtcd(t)
+	m, _ := e.members(t)
+	self := join(t, m, "a")
+	ch, err := m.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := waitView(t, ch, time.Second, "a", func(v core.View) bool { return len(v.Members) == 1 })
+	key := memberKey(e.prefix, "a")
+	lease := clientv3.WithLease(memberLease(m))
+	e.put(t, key, encodeMember(self), lease)
+	noView(t, ch, T.RetryPeriod, "the same record put again")
+	self.Meta = map[string]string{"zone": "y"}
+	e.put(t, key, encodeMember(self), lease)
+	v := waitView(t, ch, time.Second, "a in zone y", func(v core.View) bool { return v.Members[0].Meta["zone"] == "y" })
+	if v.Version != first.Version+1 {
+		t.Errorf("view %d after view %d, want the next Version", v.Version, first.Version)
+	}
+}
+
+// TestMembersLeaveReadFails checks Leave when its read of the group fails (ETC-540): it logs the
+// failure at Warn, still delivers a view without the member, the latest view without it, and
+// closes the channel.
+func TestMembersLeaveReadFails(t *testing.T) {
+	e := newEtcd(t)
+	logs := &logRecorder{}
+	m, rec := e.members(t, WithLogger(slog.New(logs)))
+	b, _ := e.members(t)
+	join(t, m, "a")
+	join(t, b, "b")
+	// The view loop's watches send nothing, so only Leave can drop a from the views.
+	rec.watchWith(func(clientv3.Watcher, context.Context, string, ...clientv3.OpOption) clientv3.WatchChan {
+		return make(chan clientv3.WatchResponse)
+	})
+	ch, err := m.Watch(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := waitView(t, ch, time.Second, "a and b", func(v core.View) bool { return slices.Equal(ids(v), []string{"a", "b"}) })
+	rec.failWith(func(r request) error {
+		if r.name == "KV.Txn" {
+			return errFake
+		}
+		return nil
+	})
+	if err := m.Leave(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var last core.View
+	for v := range ch {
+		last = v
+	}
+	if !slices.Equal(ids(last), []string{"b"}) || last.Version != seen.Version+1 {
+		t.Errorf("last view %d %v, want view %d [b]", last.Version, ids(last), seen.Version+1)
+	}
+	if w := logs.warnings(); !slices.Equal(w, []string{"etcd: reading the group after Leave failed: fake"}) {
+		t.Errorf("warnings %q, want etcd: reading the group after Leave failed: fake", w)
 	}
 }
