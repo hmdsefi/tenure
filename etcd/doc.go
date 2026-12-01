@@ -1,0 +1,64 @@
+// Copyright 2026 Hamed Yousefi
+// SPDX-License-Identifier: MPL-2.0
+
+// Package etcd keeps tenure groups in etcd v3 through go.etcd.io/etcd/client/v3: a Store keeps a
+// group's sessions, shard records and slots, and a Members keeps one member of a group and
+// follows the others. Every session and member expires with an etcd lease, which the etcd leader
+// measures on its own clock, never by a member's clock.
+//
+// A group is the keys under one prefix, followed by "/". Create the *clientv3.Client with the
+// endpoints, credentials and TLS of the cluster, and pass it with the prefix to NewStore and
+// NewMembers; neither ever closes it. It needs etcd 3.5 or later.
+//
+// # Names
+//
+// A space, a member ID and a holder are each 1 to 255 bytes of valid UTF-8 without a zero byte.
+// A space and a member ID hold no "/", and a space is none of the names tenure keeps for itself:
+// generation, member, request, slot and slots. A holder's member ID is the text before its first
+// "/", or all of it, and must be a valid member ID. Shards are 0 or more, slots 0 to 9999 and
+// slot counts 0 to 10000. CheckNames reports a space or a member ID that a Store or a Members
+// cannot hold.
+//
+// # Sessions and the server clock
+//
+// A holder's session is one etcd lease, of LeaseDuration rounded up to a whole second and at
+// least one second (etcd may raise it to its minimum TTL), with a session key attached to it.
+// The holder's shard and slot keys are attached to the same lease, so etcd deletes them when the
+// lease expires or is revoked; a shard's term lives in a key with no lease, which expiry never
+// loses. KeepAlive opens a session, revoking the lease of every other session of the same member
+// ID first, and then renews its lease with one keep-alive request each time. A session is lost
+// for good once etcd no longer has its lease, or once its holder has not renewed it within
+// LeaseDuration after sending its latest renewal; CloseSession revokes the lease and ends the
+// session for good.
+//
+// So expiry is measured on one clock, the etcd leader's monotonic clock, which counts a lease
+// for at least LeaseDuration from when the leader processed its grant or renewal, while the
+// holder counts its RenewDeadline on its own monotonic clock from before it sent that request. A
+// holder therefore stops using its shards before any other holder can take them when
+//
+//	RenewDeadline × (1 + ρ) < LeaseDuration × (1 − ρ)
+//
+// that is, when ρ is below the Timing's DriftBound, (LeaseDuration − RenewDeadline) /
+// (LeaseDuration + RenewDeadline). Here ρ bounds how far the rate of the member's monotonic
+// clock and the rate of the etcd leader's monotonic clock may each differ from real time. A
+// change of leader only extends leases, as the new leader renews every lease, and stepping the
+// wall clock of a member or of an etcd server changes nothing.
+//
+// # Membership
+//
+// A Members that joined keeps its member record, the same JSON document the Kubernetes adapter
+// uses, in a member key attached to a lease of its own, separate from store sessions: Join knows
+// the member ID but not the holder, and a process that only routes publishes nothing. The
+// client's keep-alive stream renews the lease; when the lease is lost before Leave, the Members
+// writes its key again with a new lease, retrying every RetryPeriod of WithTiming's Timing until
+// it succeeds. Watch works with or without Join: it reads the group's members and slots once,
+// then follows them with an etcd watch, and delivers a view only when the members or the slots
+// differ from the latest view.
+//
+// # Configuration
+//
+// NewStore and NewMembers never fail and send no request. Each records the first problem it
+// finds with its arguments, and every method then returns that error before doing anything else.
+// Every request goes through the KV, Lease and Watcher fields of the client, read at the time of
+// the request, so a caller may wrap them, for example to count requests.
+package etcd
