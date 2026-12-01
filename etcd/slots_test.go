@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -536,4 +537,203 @@ func TestATETC22NewIncarnation(t *testing.T) {
 	wantHeld(t, o, "a/2", 0, "b/1", T.RetryPeriod)
 	setSlots(t, o, 2)
 	claim(t, o, "a/2", 1)
+}
+
+// TestClaimSlotChoices checks ETC-300 and ETC-320 on slot keys a holder may come to have: of
+// several slots of the holder below the count, ClaimSlot returns the lowest, and one below the
+// count wins over one at or above it; the wait for an ending lease asks only about the leases of
+// slots below the count; a claim of a Store that adopted the session puts the slot key on the
+// session key's lease; a lease revoked between the read and the commit is a lost session that
+// writes nothing; claims of one holder racing from two Stores get one slot between them; and a
+// count of 0 reads as 0 and a nil slice.
+func TestClaimSlotChoices(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, rec := e.client(t)
+	s := NewStore(c, e.prefix)
+	for _, h := range []string{"a/1", "b/1", "c/1", "d/1"} {
+		keepAlive(t, s, h, T)
+	}
+	leaseA := e.sessionLease(t, "a/1")
+
+	// Several slots of a/1 below the count: the lowest, with one read, every time.
+	setSlots(t, s, 4)
+	for _, n := range []int{3, 1, 2} {
+		e.put(t, slotKey(e.prefix, n), "a/1", clientv3.WithLease(leaseA))
+	}
+	for range 8 {
+		rec.reset()
+		claim(t, s, "a/1", 1)
+		wantRequests(t, "lowest own slot", rec, "KV.Txn")
+	}
+	// One below the count and one above it: the one below.
+	setSlots(t, s, 2)
+	for range 8 {
+		claim(t, s, "a/1", 1)
+	}
+	claim(t, s, "b/1", 0)
+
+	// A full table and a retired slot on a lease of its own: only the leases below the count
+	// are asked about.
+	g, err := e.raw.Grant(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.put(t, slotKey(e.prefix, 5), "z/1", clientv3.WithLease(g.ID))
+	rec.reset()
+	wantNoSlot(t, s, "c/1", "etcd: no free slot among 2: tenure: no free slot")
+	wantRequests(t, "full", rec, "KV.Txn", "Lease.TimeToLive", "Lease.TimeToLive")
+	for i, r := range rec.requests()[1:] {
+		if r.lease == g.ID {
+			t.Errorf("full: TimeToLive %d asked about the lease of slot 5, at or above the count", i)
+		}
+	}
+
+	// d/1's lease is revoked between the read and the commit: lost, and nothing written. Slot 4
+	// is the lowest free one.
+	setSlots(t, s, 7)
+	leaseD := e.sessionLease(t, "d/1")
+	rec.onRequest(func(r request) {
+		if r.name == "KV.Txn" && len(r.then) > 0 && r.then[0].IsPut() {
+			rec.onRequest(nil)
+			if _, err := e.raw.Revoke(context.Background(), leaseD); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+		}
+	})
+	rec.reset()
+	slot, err := s.ClaimSlot(ctx, "d/1")
+	if slot != -1 {
+		t.Errorf("ClaimSlot(d/1) with its lease revoked before the commit = %d, want -1", slot)
+	}
+	wantLost(t, "lease revoked before the commit", err, fmt.Sprintf(`etcd: session "d/1" lost: lease %016x not found: tenure: session lost`, int64(leaseD)))
+	wantRequests(t, "lease revoked before the commit", rec, "KV.Txn", "KV.Txn")
+	e.wantSlotKey(t, "lease revoked before the commit", 4, "", clientv3.NoLease)
+	rec.reset()
+	wantLost(t, "KeepAlive of d/1", s.KeepAlive(ctx, "d/1", T), `etcd: session "d/1" ended: tenure: session lost`)
+	wantRequests(t, "KeepAlive of d/1", rec)
+
+	// A Store that adopted c/1's session claims on the session key's lease.
+	leaseC := e.sessionLease(t, "c/1")
+	ac, _ := e.client(t)
+	adopter := NewStore(ac, e.prefix)
+	claim(t, adopter, "c/1", 4)
+	e.wantSlotKey(t, "adopted claim", 4, "c/1", leaseC)
+
+	// One holder claims from two Stores at once, 20 rounds: one slot between them.
+	p := newEtcd(t)
+	c1, _ := p.client(t)
+	c2, _ := p.client(t)
+	s1, s2 := NewStore(c1, p.prefix), NewStore(c2, p.prefix)
+	keepAlive(t, s1, "r/1", T)
+	keepAlive(t, s1, "q/1", T)
+	setSlots(t, s1, 3)
+	claim(t, s1, "q/1", 0)
+	for round := range 20 {
+		var wg sync.WaitGroup
+		var got [2]int
+		var errs [2]error
+		begin := make(chan struct{})
+		for i, st := range []*Store{s1, s2} {
+			wg.Go(func() {
+				<-begin
+				got[i], errs[i] = st.ClaimSlot(ctx, "r/1")
+			})
+		}
+		close(begin)
+		wg.Wait()
+		if errs[0] != nil || errs[1] != nil || got[0] != 1 || got[1] != 1 {
+			t.Fatalf("round %d: ClaimSlot(r/1) from two Stores = %d, %v and %d, %v, want 1 and 1", round, got[0], errs[0], got[1], errs[1])
+		}
+		wantSlots(t, s1, 3, "q/1", "r/1", "")
+		if err := s1.ReleaseSlot(ctx, "r/1", 1); err != nil {
+			t.Fatal(err)
+		}
+		if round%4 == 3 {
+			keepAlive(t, s1, "r/1", T)
+			keepAlive(t, s1, "q/1", T)
+		}
+	}
+
+	// A count of 0: 0 and a nil slice, whatever slot keys there are.
+	setSlots(t, s1, 0)
+	if n, holders, err := s1.Slots(ctx); n != 0 || holders != nil || err != nil {
+		t.Errorf("Slots() with a count of 0 = %d, %#v, %v, want 0, nil, nil", n, holders, err)
+	}
+}
+
+// TestClaimSlotExpiryWait checks ETC-320's wait with a Lease whose TimeToLive reports every lease
+// with a TTL of 0: a full table is refused with slot -1 and tenure.ErrNoSlot after at most 2 s,
+// never claimed, reading every 100 ms; ClaimSlot returns ctx's error as soon as ctx ends, with no
+// further request; and every round runs the local check again, so a holder whose LeaseDuration
+// passes while it waits is lost.
+func TestClaimSlotExpiryWait(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, rec := e.client(t)
+	ttl := &zeroTTL{Lease: c.Lease}
+	c.Lease = ttl
+	var offset atomic.Int64
+	s := NewStore(c, e.prefix)
+	s.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	keepAlive(t, s, "a/1", T)
+	g, err := e.raw.Grant(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setSlots(t, s, 1)
+	e.put(t, slotKey(e.prefix, 0), "z/1", clientv3.WithLease(g.ID))
+
+	// Bounded: refused after at most 2 s, having read again every 100 ms.
+	rec.reset()
+	start := time.Now()
+	wantNoSlot(t, s, "a/1", "etcd: no free slot among 1: tenure: no free slot")
+	if d := time.Since(start); d < expiryWait-2*expiryPoll || d > expiryWait+time.Second {
+		t.Errorf("the refusal came after %v, want about %v", d, expiryWait)
+	}
+	names := rec.names()
+	if n := len(names); n < 24 || n > 2*int(expiryWait/expiryPoll) {
+		t.Errorf("%d requests while waiting, want a read and a TimeToLive every %v for %v: %q", n, expiryPoll, expiryWait, names)
+	}
+	for i, name := range names {
+		if want := []string{"KV.Txn", "Lease.TimeToLive"}[i%2]; name != want {
+			t.Errorf("request %d is %s, want %s: %q", i, name, want, names)
+			break
+		}
+	}
+	e.wantSlotKey(t, "after the wait", 0, "z/1", g.ID)
+	keepAlive(t, s, "a/1", T)
+
+	// ctx ends while ClaimSlot waits: its error at once, with no further request.
+	callCtx, cancel := context.WithCancel(ctx)
+	ttl.reports.Store(0)
+	ttl.after = func(n int64) {
+		if n == 2 {
+			cancel()
+		}
+	}
+	rec.reset()
+	slot, err := s.ClaimSlot(callCtx, "a/1")
+	ttl.after = nil
+	cancel()
+	if slot != -1 {
+		t.Errorf("ClaimSlot canceled while waiting = %d, want -1", slot)
+	}
+	wantErr(t, "canceled while waiting", err, "context canceled")
+	wantRequests(t, "canceled while waiting", rec, "KV.Txn", "Lease.TimeToLive", "KV.Txn", "Lease.TimeToLive")
+
+	// a/1's LeaseDuration passes on the Store's clock while it waits: lost in the next round.
+	keepAlive(t, s, "a/1", T)
+	lease := e.sessionLease(t, "a/1")
+	ttl.after = func(int64) { offset.Store(int64(T.LeaseDuration)) }
+	rec.reset()
+	slot, err = s.ClaimSlot(ctx, "a/1")
+	ttl.after = nil
+	if slot != -1 {
+		t.Errorf("ClaimSlot lost while waiting = %d, want -1", slot)
+	}
+	wantLost(t, "lost while waiting", err, `etcd: session "a/1" lost: not renewed for 3s: tenure: session lost`)
+	wantRequests(t, "lost while waiting", rec, "KV.Txn", "Lease.TimeToLive", "Lease.Revoke")
+	e.wantGone(t, "a/1", lease)
+	e.wantSlotKey(t, "after the loss", 0, "z/1", g.ID)
 }
