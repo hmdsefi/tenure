@@ -312,7 +312,9 @@ func TestCloseSessionRevokes(t *testing.T) {
 	lease := e.sessionLease(t, "a/1")
 	// Records as a grant leaves them: x/0 held by a/1 (holder key on its lease); x/1 whose holder
 	// key went with an earlier lease; y/2 held by b/1; x/3 whose holder key names b/1 while its
-	// term key still names a/1; and keys outside the layout or with malformed values.
+	// term key still names a/1; x/6 whose holder key, on no lease, names a/1 at a later term than
+	// its term key; x/7 cleared already; x/5 whose term key names a/1 but whose holder key is
+	// malformed; and keys outside the layout or with malformed values.
 	e.put(t, holderKey(p, "x", 0), "5 a/1", clientv3.WithLease(lease))
 	e.put(t, termKey(p, "x", 0), "5 a/1")
 	e.put(t, termKey(p, "x", 1), "7 a/1")
@@ -320,9 +322,17 @@ func TestCloseSessionRevokes(t *testing.T) {
 	e.put(t, termKey(p, "y", 2), "9 b/1")
 	e.put(t, holderKey(p, "x", 3), "4 b/1")
 	e.put(t, termKey(p, "x", 3), "3 a/1")
+	e.put(t, holderKey(p, "x", 6), "8 a/1")
+	e.put(t, termKey(p, "x", 6), "7 a/1")
+	e.put(t, termKey(p, "x", 7), "4")
+	e.put(t, holderKey(p, "x", 5), "zzz")
+	e.put(t, termKey(p, "x", 5), "5 a/1")
 	e.put(t, holderKey(p, "x", 0)+"/split", "zzz")
 	e.put(t, termKey(p, "x", 9), "bad a/1")
-	untouched := []string{holderKey(p, "y", 2), termKey(p, "y", 2), holderKey(p, "x", 3), termKey(p, "x", 3), holderKey(p, "x", 0) + "/split", termKey(p, "x", 9)}
+	untouched := []string{
+		holderKey(p, "y", 2), termKey(p, "y", 2), holderKey(p, "x", 3), termKey(p, "x", 3), termKey(p, "x", 7),
+		holderKey(p, "x", 5), termKey(p, "x", 5), holderKey(p, "x", 0) + "/split", termKey(p, "x", 9),
+	}
 	revs := map[string]int64{}
 	for _, k := range untouched {
 		revs[k] = e.get(t, k).ModRevision
@@ -334,10 +344,12 @@ func TestCloseSessionRevokes(t *testing.T) {
 	}
 	wantRequests(t, "close a/1", rec, "KV.Get", "Lease.Revoke", "KV.Get", "KV.Txn")
 	e.wantGone(t, "a/1", lease)
-	if kv := e.get(t, holderKey(p, "x", 0)); kv != nil {
-		t.Errorf("holder key of x/0 = %q, want it deleted", kv.Value)
+	for _, shard := range []int{0, 6} {
+		if kv := e.get(t, holderKey(p, "x", shard)); kv != nil {
+			t.Errorf("holder key of x/%d = %q, want it deleted", shard, kv.Value)
+		}
 	}
-	for k, want := range map[string]string{termKey(p, "x", 0): "5", termKey(p, "x", 1): "7"} {
+	for k, want := range map[string]string{termKey(p, "x", 0): "5", termKey(p, "x", 1): "7", termKey(p, "x", 6): "8"} {
 		if kv := e.get(t, k); kv == nil || string(kv.Value) != want {
 			t.Errorf("%s = %v, want %q", k, kv, want)
 		}
@@ -434,4 +446,268 @@ func TestCloseSessionManyRecords(t *testing.T) {
 			t.Errorf("term key of x/%d = %v, want %d", i, kv, i+1)
 		}
 	}
+}
+
+// TestSessionLocalExpiry checks ETC-120's local check on the Store's clock: a renewal sent just
+// before LeaseDuration since the latest one renews and restarts the count from when it was sent,
+// with the Timing it carries; a call at exactly LeaseDuration after it finds the session lost.
+func TestSessionLocalExpiry(t *testing.T) {
+	e := newEtcd(t)
+	c, rec := e.client(t)
+	s := NewStore(c, e.prefix)
+	ctx := t.Context()
+	const h = "a/1"
+	base := time.Now()
+	clock := base
+	s.now = func() time.Time { return clock }
+
+	if err := s.KeepAlive(ctx, h, T); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	lease := e.sessionLease(t, h)
+
+	// Just before LeaseDuration (above RenewDeadline): renewed, from this renewal on.
+	clock = base.Add(T.LeaseDuration - time.Nanosecond)
+	if err := s.KeepAlive(ctx, h, T); err != nil {
+		t.Fatalf("renew just before LeaseDuration: %v", err)
+	}
+	// Just before LeaseDuration after that renewal, with a shorter Timing: renewed.
+	short := core.Timing{LeaseDuration: 2 * time.Second, RenewDeadline: 1500 * time.Millisecond, RetryPeriod: 500 * time.Millisecond, SlotGrace: 2 * time.Second}
+	clock = clock.Add(T.LeaseDuration - time.Nanosecond)
+	if err := s.KeepAlive(ctx, h, short); err != nil {
+		t.Fatalf("renew just before LeaseDuration after the latest renewal: %v", err)
+	}
+	// Exactly the shorter LeaseDuration after the latest renewal: lost, and the lease revoked.
+	clock = clock.Add(short.LeaseDuration)
+	rec.reset()
+	wantErr(t, "at LeaseDuration", s.KeepAlive(ctx, h, short), `etcd: session "a/1" lost: not renewed for 2s: tenure: session lost`)
+	wantRequests(t, "at LeaseDuration", rec, "Lease.Revoke")
+	e.wantGone(t, h, lease)
+}
+
+// TestOpenRaces checks ETC-110 against writes that land between an open's read and its commit: a
+// session key of the member ID itself fails the commit, and the next round revokes it; holder's
+// own session key, opened by another Store, is adopted, and the lease the open granted is revoked;
+// a lease that ends between the read and the adoption, or before the open revokes it, is gone
+// already; an adopted lease shorter than the Timing needs is refused, and the Store keeps no state.
+func TestOpenRaces(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	grant := func() clientv3.LeaseID {
+		g, err := e.raw.Grant(context.Background(), 30)
+		if err != nil {
+			t.Fatalf("grant: %v", err)
+		}
+		return g.ID
+	}
+	// once makes rec run f before the first request that match accepts, then nothing more.
+	once := func(rec *recorder, match func(r request) bool, f func(r request)) {
+		rec.onRequest(func(r request) {
+			if match(r) {
+				rec.onRequest(nil)
+				f(r)
+			}
+		})
+	}
+	isCommit := func(r request) bool { return r.name == "KV.Txn" && len(r.then) > 0 && r.then[0].IsPut() }
+
+	t.Run("member key", func(t *testing.T) {
+		c, rec := e.client(t)
+		s := NewStore(c, e.prefix)
+		var injected clientv3.LeaseID
+		once(rec, isCommit, func(request) {
+			injected = grant()
+			e.put(t, sessionKey(e.prefix, "m"), "", clientv3.WithLease(injected))
+		})
+		if err := s.KeepAlive(ctx, "m/1", T); err != nil {
+			t.Fatal(err)
+		}
+		wantRequests(t, "open", rec, "KV.Txn", "Lease.Grant", "KV.Txn", "KV.Txn", "Lease.Revoke", "KV.Txn")
+		if reqs := rec.requests(); len(reqs) == 6 && reqs[4].lease != injected {
+			t.Errorf("revoked %016x, want the injected %016x", int64(reqs[4].lease), int64(injected))
+		}
+		e.wantGone(t, "m", injected)
+		e.sessionLease(t, "m/1")
+	})
+
+	t.Run("own key", func(t *testing.T) {
+		c, rec := e.client(t)
+		s := NewStore(c, e.prefix)
+		var injected clientv3.LeaseID
+		once(rec, isCommit, func(request) {
+			injected = grant()
+			e.put(t, sessionKey(e.prefix, "o/1"), "", clientv3.WithLease(injected))
+		})
+		if err := s.KeepAlive(ctx, "o/1", T); err != nil {
+			t.Fatal(err)
+		}
+		wantRequests(t, "open", rec, "KV.Txn", "Lease.Grant", "KV.Txn", "KV.Txn", "Lease.KeepAliveOnce", "Lease.Revoke")
+		reqs := rec.requests()
+		if len(reqs) != 6 {
+			return
+		}
+		if reqs[4].lease != injected {
+			t.Errorf("adopted %016x, want the injected %016x", int64(reqs[4].lease), int64(injected))
+		}
+		granted := reqs[5].lease
+		if granted == injected {
+			t.Fatal("revoked the adopted lease, want the granted one")
+		}
+		if ttl, _ := e.ttl(t, granted); ttl != -1 {
+			t.Errorf("the granted lease has TTL %d, want it revoked", ttl)
+		}
+		if got := e.sessionLease(t, "o/1"); got != injected {
+			t.Errorf("session key on %016x, want the adopted %016x", int64(got), int64(injected))
+		}
+		rec.reset()
+		if err := s.KeepAlive(ctx, "o/1", T); err != nil {
+			t.Fatal(err)
+		}
+		if reqs := rec.requests(); len(reqs) != 1 || reqs[0].name != "Lease.KeepAliveOnce" || reqs[0].lease != injected {
+			t.Errorf("renewal: requests %+v, want one keep-alive of %016x", reqs, int64(injected))
+		}
+	})
+
+	t.Run("adopted lease ends", func(t *testing.T) {
+		ca, _ := e.client(t)
+		if err := NewStore(ca, e.prefix).KeepAlive(ctx, "p/1", T); err != nil {
+			t.Fatal(err)
+		}
+		lease := e.sessionLease(t, "p/1")
+		c, rec := e.client(t)
+		s := NewStore(c, e.prefix)
+		once(rec, func(r request) bool { return r.name == "Lease.KeepAliveOnce" }, func(request) {
+			if _, err := e.raw.Revoke(context.Background(), lease); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+		})
+		if err := s.KeepAlive(ctx, "p/1", T); err != nil {
+			t.Fatal(err)
+		}
+		wantRequests(t, "open", rec, "KV.Txn", "Lease.KeepAliveOnce", "KV.Txn", "Lease.Grant", "KV.Txn")
+		if got := e.sessionLease(t, "p/1"); got == lease {
+			t.Error("the session key is on the ended lease")
+		}
+	})
+
+	t.Run("other lease ends", func(t *testing.T) {
+		ca, _ := e.client(t)
+		if err := NewStore(ca, e.prefix).KeepAlive(ctx, "q/1", T); err != nil {
+			t.Fatal(err)
+		}
+		lease := e.sessionLease(t, "q/1")
+		c, rec := e.client(t)
+		s := NewStore(c, e.prefix)
+		once(rec, func(r request) bool { return r.name == "Lease.Revoke" }, func(request) {
+			if _, err := e.raw.Revoke(context.Background(), lease); err != nil {
+				t.Errorf("revoke: %v", err)
+			}
+		})
+		if err := s.KeepAlive(ctx, "q/2", T); err != nil {
+			t.Fatal(err)
+		}
+		wantRequests(t, "open", rec, "KV.Txn", "Lease.Revoke", "Lease.Grant", "KV.Txn")
+		e.sessionLease(t, "q/2")
+	})
+
+	t.Run("adopted lease too short", func(t *testing.T) {
+		ca, _ := e.client(t)
+		if err := NewStore(ca, e.prefix).KeepAlive(ctx, "r/1", T); err != nil {
+			t.Fatal(err)
+		}
+		lease := e.sessionLease(t, "r/1")
+		c, rec := e.client(t)
+		s := NewStore(c, e.prefix)
+		long := core.Timing{LeaseDuration: 10 * time.Second, RenewDeadline: 8 * time.Second, RetryPeriod: 2 * time.Second, SlotGrace: 10 * time.Second}
+		wantErr(t, "adopt", s.KeepAlive(ctx, "r/1", long), `etcd: KeepAlive: LeaseDuration 10s needs a lease of 10s, and the session of "r/1" has 3s`)
+		wantRequests(t, "adopt", rec, "KV.Txn", "Lease.KeepAliveOnce")
+		rec.reset()
+		if err := s.KeepAlive(ctx, "r/1", T); err != nil {
+			t.Fatal(err)
+		}
+		wantRequests(t, "adopt with T", rec, "KV.Txn", "Lease.KeepAliveOnce")
+		if got := e.sessionLease(t, "r/1"); got != lease {
+			t.Errorf("session key on %016x, want %016x kept", int64(got), int64(lease))
+		}
+	})
+}
+
+// TestSessionEndsMidCall checks ETC-110, ETC-120 and ETC-140 for a session that ends while a call
+// is under way: an open whose commit fails revokes the lease it granted, also when ctx is done;
+// an open that CloseSession ends before it finishes revokes the lease it granted; a renewal that
+// the session's end overtakes reports the end; and CloseSession revokes the lease the Store knows
+// also when the session key is gone.
+func TestSessionEndsMidCall(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, rec := e.client(t)
+	s := NewStore(c, e.prefix)
+	isCommit := func(r request) bool { return r.name == "KV.Txn" && len(r.then) > 0 && r.then[0].IsPut() }
+
+	// The commit fails as ctx ends: the granted lease is revoked all the same.
+	callCtx, cancel := context.WithCancel(ctx)
+	rec.onRequest(func(r request) {
+		if isCommit(r) {
+			cancel()
+		}
+	})
+	wantErr(t, "commit canceled", s.KeepAlive(callCtx, "a/1", T), "etcd: KeepAlive: context canceled")
+	rec.onRequest(nil)
+	wantRequests(t, "commit canceled", rec, "KV.Txn", "Lease.Grant", "KV.Txn", "Lease.Revoke")
+	if reqs := rec.requests(); len(reqs) == 4 {
+		if ttl, _ := e.ttl(t, reqs[3].lease); ttl != -1 {
+			t.Errorf("commit canceled: the granted lease has TTL %d, want it revoked", ttl)
+		}
+	}
+	if kv := e.get(t, sessionKey(e.prefix, "a/1")); kv != nil {
+		t.Error("commit canceled: a/1 has a session key")
+	}
+	rec.reset()
+	if err := s.KeepAlive(ctx, "a/1", T); err != nil {
+		t.Fatalf("open after the failure: %v", err)
+	}
+	wantRequests(t, "open after the failure", rec, "KV.Txn", "Lease.Grant", "KV.Txn")
+
+	// CloseSession runs between the open's read and its commit: the open ends, revoking its lease.
+	rec.reset()
+	rec.onRequest(func(r request) {
+		if isCommit(r) {
+			rec.onRequest(nil)
+			if err := s.CloseSession(ctx, "b/1"); err != nil {
+				t.Errorf("close: %v", err)
+			}
+		}
+	})
+	wantErr(t, "closed while opening", s.KeepAlive(ctx, "b/1", T), `etcd: session "b/1" ended: tenure: session lost`)
+	wantRequests(t, "closed while opening", rec, "KV.Txn", "Lease.Grant", "KV.Txn", "KV.Get", "KV.Get", "Lease.Revoke")
+	if reqs := rec.requests(); len(reqs) == 6 {
+		e.wantGone(t, "b/1", reqs[5].lease)
+	}
+
+	// The session ends while its renewal is on its way: the renewal reports the end.
+	if err := s.KeepAlive(ctx, "c/1", T); err != nil {
+		t.Fatal(err)
+	}
+	rec.onRequest(func(r request) {
+		if r.name == "Lease.KeepAliveOnce" {
+			rec.onRequest(nil)
+			s.end("c/1")
+		}
+	})
+	wantErr(t, "ended while renewing", s.KeepAlive(ctx, "c/1", T), `etcd: session "c/1" ended: tenure: session lost`)
+
+	// CloseSession revokes the lease the Store knows, though the session key is gone.
+	if err := s.KeepAlive(ctx, "d/1", T); err != nil {
+		t.Fatal(err)
+	}
+	lease := e.sessionLease(t, "d/1")
+	if _, err := e.raw.Delete(ctx, sessionKey(e.prefix, "d/1")); err != nil {
+		t.Fatal(err)
+	}
+	rec.reset()
+	if err := s.CloseSession(ctx, "d/1"); err != nil {
+		t.Fatal(err)
+	}
+	wantRequests(t, "close d/1", rec, "KV.Get", "Lease.Revoke", "KV.Get")
+	e.wantGone(t, "d/1", lease)
 }
