@@ -35,6 +35,10 @@ package etcd
 //	rec.onRequest(f) calls f(r) after recording each later request r and before sending it, on
 //	                 the caller's goroutine; f may block or write through e.raw, for example a
 //	                 key before each commit (r.name "KV.Txn" with a put in r.then). nil removes it.
+//	rec.watchWith(f) makes each later watch of rec's clients return f(inner, ctx, key, opts...)
+//	                 instead of the inner Watcher's channel; f may call inner.Watch itself, keep
+//	                 ctx (canceled once the watcher is done with the watch) or return a channel of
+//	                 its own. nil removes it.
 //
 // The KV wrapper of AT-ETC-09 is such a hook: e.injectBeforeCommit(t, rec, key, v) puts key
 // through e.raw before each later transaction of rec's clients that has a put among its
@@ -219,10 +223,15 @@ type request struct {
 
 // recorder records the requests of the wrappers of one or more clients.
 type recorder struct {
-	mu   sync.Mutex
-	reqs []request
-	hook func(r request)
+	mu    sync.Mutex
+	reqs  []request
+	hook  func(r request)
+	watch watchFunc
 }
+
+// watchFunc replaces a watch: it returns the channel of the watch of key with opts and ctx, which
+// inner, the wrapped Watcher, would otherwise make.
+type watchFunc func(inner clientv3.Watcher, ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan
 
 // record records req, then calls the hook, if any, before the wrapper sends req.
 func (r *recorder) record(req request) {
@@ -271,6 +280,14 @@ func (r *recorder) onRequest(f func(req request)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.hook = f
+}
+
+// watchWith makes each later watch of the wrappers return f(inner, ctx, key, opts...) in place of
+// the inner Watcher's channel. nil removes it.
+func (r *recorder) watchWith(f watchFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.watch = f
 }
 
 // wrap replaces the KV, Lease and Watcher fields of c with wrappers of them that record into
@@ -397,6 +414,12 @@ type recWatcher struct {
 
 func (w *recWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
 	w.rec.record(request{name: "Watcher.Watch", key: key})
+	w.rec.mu.Lock()
+	f := w.rec.watch
+	w.rec.mu.Unlock()
+	if f != nil {
+		return f(w.Watcher, ctx, key, opts...)
+	}
 	return w.Watcher.Watch(ctx, key, opts...)
 }
 

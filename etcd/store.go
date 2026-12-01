@@ -27,6 +27,9 @@ type Store struct {
 	mu sync.Mutex
 	// sessions holds what the Store knows of each holder's session (session.go).
 	sessions map[string]*session
+	// warned holds, by key, the latest revision at which WatchHolders logged the key as skipped
+	// (holders.go).
+	warned map[string]int64
 }
 
 // NewStore returns a Store that keeps the group whose keys begin with prefix followed by "/".
@@ -39,7 +42,8 @@ type Store struct {
 // prefixes of two groups in one etcd cluster must differ, and neither may begin with the other
 // followed by "/".
 func NewStore(client *clientv3.Client, prefix string, opts ...Option) *Store {
-	return &Store{config: newConfig(client, prefix, opts), now: time.Now, sessions: map[string]*session{}}
+	return &Store{config: newConfig(client, prefix, opts), now: time.Now, sessions: map[string]*session{},
+		warned: map[string]int64{}}
 }
 
 // CheckNames returns the Store's configuration error, if any. Otherwise it returns an error for

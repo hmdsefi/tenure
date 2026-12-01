@@ -710,11 +710,13 @@ func TestATETC11Holdings(t *testing.T) {
 	wantErr(t, "malformed holder key", err, fmt.Sprintf(`etcd: key %s: invalid value "6"`, holderKey(e.prefix, "x", 5)))
 }
 
-// TestATETC23ConfirmVersions checks ETC-250 and ETC-260, without the watch clause: every write
-// to a record takes a Version above every earlier one, of any record; Confirm reads the record
-// in one transaction with no write, as Holdings shows it; an absent record reads as
-// Holding{Space, Shard}; renewals over 5 s change no Version; and Confirm needs the caller's
-// live session. The acceptance test's steps were written from the issue's text: the original
+// TestATETC23ConfirmVersions checks ETC-250 and ETC-260: every write to a record takes a Version
+// above every earlier one, of any record; Confirm reads the record in one transaction with no
+// write, as Holdings shows it; an absent record reads as Holding{Space, Shard}; renewals over
+// 5 s change no Version; and Confirm needs the caller's live session. Its watch clause: a
+// WatchHolders channel opened first sends each write as the record Holdings then shows, Version
+// included, and nothing for Confirm, renewals, or the revocation of a holder's lease when another
+// incarnation opens. The acceptance test's steps were written from the issue's text: the original
 // text is unavailable.
 func TestATETC23ConfirmVersions(t *testing.T) {
 	e := newEtcd(t)
@@ -723,6 +725,7 @@ func TestATETC23ConfirmVersions(t *testing.T) {
 	s := NewStore(c, e.prefix)
 	keepAlive(t, s, "a/1", T)
 	keepAlive(t, s, "b/1", T)
+	ch := watchHolders(t, s, ctx)
 	var last uint64
 	step := func(what, space string, shard int) tenure.Holding {
 		t.Helper()
@@ -731,6 +734,7 @@ func TestATETC23ConfirmVersions(t *testing.T) {
 			t.Fatalf("%s: version %d, want above %d", what, h.Version, last)
 		}
 		last = h.Version
+		nextHolding(t, what+": watch", ch, h)
 		return h
 	}
 	t1 := acquire(t, s, "a/1", "x", 0)
@@ -814,6 +818,11 @@ func TestATETC23ConfirmVersions(t *testing.T) {
 	if after := e.holding(t, "x", 0); after != held {
 		t.Errorf("record after b/1's loss %+v, want %+v", after, held)
 	}
+
+	// The watch sent nothing for Confirm, the renewals and b/1's revoked lease: its next value
+	// is the next write.
+	acquire(t, s, "a/1", "x", 8)
+	step("grant after Confirm and renewals", "x", 8)
 }
 
 // TestAcquireAdoptsSession checks ETC-110's adoption: a Store that never saw a holder whose

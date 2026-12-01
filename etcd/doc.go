@@ -57,6 +57,12 @@
 // finds the holder key of a lease with under a second left reads again for up to two seconds.
 // Versions are etcd revisions: a record's Version is the revision of its latest write.
 //
+// WatchHolders follows every shard record of the group with one etcd watch of the shard keys,
+// from the revision of a read it makes first, and sends each write as the record after it, in
+// commit order. As a lease's expiry changes no record, it sends nothing. Rather than skip a
+// change, a channel is closed when its buffer of 1024 values is full and when the watch fails,
+// ends or starts at a revision etcd has compacted.
+//
 // # Slots
 //
 // The slot count is a key with no lease, and each held slot is a key naming its holder, attached
