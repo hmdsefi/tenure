@@ -527,7 +527,6 @@ func TestATPGS27ConfirmRace(t *testing.T) {
 			s1, _ := d.store(t, g)
 			s2, rec2 := d.store(t, g)
 			taker := fmt.Sprintf("t%d/1", lane)
-			keepAlive(t, s2, taker, T)
 			rec2.onStatement(func(q string) {
 				if strings.HasPrefix(q, "UPDATE tenure_shards SET holder = $4") || strings.HasPrefix(q, "INSERT INTO tenure_shards") {
 					time.Sleep(jitter(30 * time.Millisecond))
@@ -536,14 +535,23 @@ func TestATPGS27ConfirmRace(t *testing.T) {
 			for round := range rounds {
 				holder := fmt.Sprintf("h%d/%d", lane, round)
 				shard := lane*rounds + round
-				keepAlive(t, s1, holder, tiny)
+				// The sessions are set up with T, whose lease outlasts any wait for the database,
+				// and only then does the holder's lease become tiny: Acquire decides on now(),
+				// the start of its transaction, so a holder opened with tiny would have to start
+				// Acquire within 200 ms, which a loaded runner can miss. The taker renews each
+				// round, as the lane's rounds together can outlast T.
+				keepAlive(t, s2, taker, T)
+				keepAlive(t, s1, holder, T)
 				acquire(t, s1, holder, "x", shard)
+				keepAlive(t, s1, holder, tiny)
 				// Race at the expiry, give or take 30 ms.
 				time.Sleep(tiny.LeaseDuration - 30*time.Millisecond + jitter(60*time.Millisecond))
 				var renewErr, takeErr error
 				var takeTerm core.Term
 				var race sync.WaitGroup
-				race.Go(func() { renewErr = s1.KeepAlive(context.Background(), holder, tiny) })
+				// The renewal races the tiny lease's expiry; the lease it grants is T, so that
+				// Confirm after it does not have to start within 200 ms either.
+				race.Go(func() { renewErr = s1.KeepAlive(context.Background(), holder, T) })
 				race.Go(func() { takeTerm, takeErr = s2.Acquire(context.Background(), taker, "x", shard) })
 				race.Wait()
 				var held *tenure.HeldError
