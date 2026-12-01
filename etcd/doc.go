@@ -57,6 +57,14 @@
 // finds the holder key of a lease with under a second left reads again for up to two seconds.
 // Versions are etcd revisions: a record's Version is the revision of its latest write.
 //
+// # Slots
+//
+// The slot count is a key with no lease, and each held slot is a key naming its holder, attached
+// to the holder's session lease, so a slot is free once that lease expires or is revoked.
+// ClaimSlot claims the lowest free slot below the count in a transaction that fails when the
+// count or any slot key changed since ClaimSlot read them; like Acquire, it waits up to two
+// seconds for a slot whose holder's lease has under a second left.
+//
 // # Membership
 //
 // A Members that joined keeps its member record, the same JSON document the Kubernetes adapter
