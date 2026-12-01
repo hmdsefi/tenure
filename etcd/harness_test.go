@@ -35,6 +35,11 @@ package etcd
 //	rec.onRequest(f) calls f(r) after recording each later request r and before sending it, on
 //	                 the caller's goroutine; f may block or write through e.raw, for example a
 //	                 key before each commit (r.name "KV.Txn" with a put in r.then). nil removes it.
+//	rec.keepAliveWith(f) makes each later Lease.KeepAlive of rec's clients return
+//	                 f(inner, ctx, lease) instead of the inner Lease's channel and error; f may
+//	                 call inner.KeepAlive itself and pass its responses on. nil removes it.
+//	rec.failWith(f) makes each later request r of rec's clients, but a watch, return the error
+//	                 f(r) without sending it, when that is not nil. nil removes it.
 //	rec.watchWith(f) makes each later watch of rec's clients return f(inner, ctx, key, opts...)
 //	                 instead of the inner Watcher's channel; f may call inner.Watch itself, keep
 //	                 ctx (canceled once the watcher is done with the watch) or return a channel of
@@ -223,25 +228,44 @@ type request struct {
 
 // recorder records the requests of the wrappers of one or more clients.
 type recorder struct {
-	mu    sync.Mutex
-	reqs  []request
-	hook  func(r request)
-	watch watchFunc
+	mu        sync.Mutex
+	reqs      []request
+	hook      func(r request)
+	watch     watchFunc
+	keepAlive keepAliveFunc
+	fail      func(r request) error
 }
+
+// keepAliveFunc replaces a Lease.KeepAlive: it returns the channel and the error of the
+// keep-alive of lease with ctx, which inner, the wrapped Lease, would otherwise make.
+type keepAliveFunc func(inner clientv3.Lease, ctx context.Context, lease clientv3.LeaseID) (<-chan *clientv3.LeaseKeepAliveResponse, error)
 
 // watchFunc replaces a watch: it returns the channel of the watch of key with opts and ctx, which
 // inner, the wrapped Watcher, would otherwise make.
 type watchFunc func(inner clientv3.Watcher, ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan
 
-// record records req, then calls the hook, if any, before the wrapper sends req.
-func (r *recorder) record(req request) {
+// record records req, then calls the hook, if any, before the wrapper sends req. It returns the
+// error that failWith's function returns for req; the wrapper then returns it and sends nothing.
+func (r *recorder) record(req request) error {
 	r.mu.Lock()
 	r.reqs = append(r.reqs, req)
-	hook := r.hook
+	hook, fail := r.hook, r.fail
 	r.mu.Unlock()
 	if hook != nil {
 		hook(req)
 	}
+	if fail != nil {
+		return fail(req)
+	}
+	return nil
+}
+
+// failWith makes each later request r of the wrappers, but a watch, return f(r) without being
+// sent when f(r) is not nil. nil removes it.
+func (r *recorder) failWith(f func(r request) error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fail = f
 }
 
 // requests returns the recorded requests, in the order they started.
@@ -290,6 +314,14 @@ func (r *recorder) watchWith(f watchFunc) {
 	r.watch = f
 }
 
+// keepAliveWith makes each later Lease.KeepAlive of the wrappers return f(inner, ctx, lease) in
+// place of the inner Lease's. nil removes it.
+func (r *recorder) keepAliveWith(f keepAliveFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.keepAlive = f
+}
+
 // wrap replaces the KV, Lease and Watcher fields of c with wrappers of them that record into
 // rec, and returns c.
 func wrap(c *clientv3.Client, rec *recorder) *clientv3.Client {
@@ -312,27 +344,37 @@ type recKV struct {
 }
 
 func (k *recKV) Put(ctx context.Context, key, val string, opts ...clientv3.OpOption) (*clientv3.PutResponse, error) {
-	k.rec.record(request{name: "KV.Put", key: key})
+	if err := k.rec.record(request{name: "KV.Put", key: key}); err != nil {
+		return nil, err
+	}
 	return k.KV.Put(ctx, key, val, opts...)
 }
 
 func (k *recKV) Get(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.GetResponse, error) {
-	k.rec.record(request{name: "KV.Get", key: key})
+	if err := k.rec.record(request{name: "KV.Get", key: key}); err != nil {
+		return nil, err
+	}
 	return k.KV.Get(ctx, key, opts...)
 }
 
 func (k *recKV) Delete(ctx context.Context, key string, opts ...clientv3.OpOption) (*clientv3.DeleteResponse, error) {
-	k.rec.record(request{name: "KV.Delete", key: key})
+	if err := k.rec.record(request{name: "KV.Delete", key: key}); err != nil {
+		return nil, err
+	}
 	return k.KV.Delete(ctx, key, opts...)
 }
 
 func (k *recKV) Compact(ctx context.Context, rev int64, opts ...clientv3.CompactOption) (*clientv3.CompactResponse, error) {
-	k.rec.record(request{name: "KV.Compact"})
+	if err := k.rec.record(request{name: "KV.Compact"}); err != nil {
+		return nil, err
+	}
 	return k.KV.Compact(ctx, rev, opts...)
 }
 
 func (k *recKV) Do(ctx context.Context, op clientv3.Op) (clientv3.OpResponse, error) {
-	k.rec.record(request{name: "KV.Do", key: string(op.KeyBytes())})
+	if err := k.rec.record(request{name: "KV.Do", key: string(op.KeyBytes())}); err != nil {
+		return clientv3.OpResponse{}, err
+	}
 	return k.KV.Do(ctx, op)
 }
 
@@ -366,7 +408,9 @@ func (t *recTxn) Else(ops ...clientv3.Op) clientv3.Txn {
 }
 
 func (t *recTxn) Commit() (*clientv3.TxnResponse, error) {
-	t.kv.rec.record(request{name: "KV.Txn", cmps: t.cmps, then: t.then, els: t.els})
+	if err := t.kv.rec.record(request{name: "KV.Txn", cmps: t.cmps, then: t.then, els: t.els}); err != nil {
+		return nil, err
+	}
 	return t.kv.KV.Txn(t.ctx).If(t.cmps...).Then(t.then...).Else(t.els...).Commit()
 }
 
@@ -377,32 +421,50 @@ type recLease struct {
 }
 
 func (l *recLease) Grant(ctx context.Context, ttl int64) (*clientv3.LeaseGrantResponse, error) {
-	l.rec.record(request{name: "Lease.Grant"})
+	if err := l.rec.record(request{name: "Lease.Grant"}); err != nil {
+		return nil, err
+	}
 	return l.Lease.Grant(ctx, ttl)
 }
 
 func (l *recLease) Revoke(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseRevokeResponse, error) {
-	l.rec.record(request{name: "Lease.Revoke", lease: id})
+	if err := l.rec.record(request{name: "Lease.Revoke", lease: id}); err != nil {
+		return nil, err
+	}
 	return l.Lease.Revoke(ctx, id)
 }
 
 func (l *recLease) TimeToLive(ctx context.Context, id clientv3.LeaseID, opts ...clientv3.LeaseOption) (*clientv3.LeaseTimeToLiveResponse, error) {
-	l.rec.record(request{name: "Lease.TimeToLive", lease: id})
+	if err := l.rec.record(request{name: "Lease.TimeToLive", lease: id}); err != nil {
+		return nil, err
+	}
 	return l.Lease.TimeToLive(ctx, id, opts...)
 }
 
 func (l *recLease) Leases(ctx context.Context) (*clientv3.LeaseLeasesResponse, error) {
-	l.rec.record(request{name: "Lease.Leases"})
+	if err := l.rec.record(request{name: "Lease.Leases"}); err != nil {
+		return nil, err
+	}
 	return l.Lease.Leases(ctx)
 }
 
 func (l *recLease) KeepAlive(ctx context.Context, id clientv3.LeaseID) (<-chan *clientv3.LeaseKeepAliveResponse, error) {
-	l.rec.record(request{name: "Lease.KeepAlive", lease: id})
+	if err := l.rec.record(request{name: "Lease.KeepAlive", lease: id}); err != nil {
+		return nil, err
+	}
+	l.rec.mu.Lock()
+	f := l.rec.keepAlive
+	l.rec.mu.Unlock()
+	if f != nil {
+		return f(l.Lease, ctx, id)
+	}
 	return l.Lease.KeepAlive(ctx, id)
 }
 
 func (l *recLease) KeepAliveOnce(ctx context.Context, id clientv3.LeaseID) (*clientv3.LeaseKeepAliveResponse, error) {
-	l.rec.record(request{name: "Lease.KeepAliveOnce", lease: id})
+	if err := l.rec.record(request{name: "Lease.KeepAliveOnce", lease: id}); err != nil {
+		return nil, err
+	}
 	return l.Lease.KeepAliveOnce(ctx, id)
 }
 
@@ -413,7 +475,7 @@ type recWatcher struct {
 }
 
 func (w *recWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpOption) clientv3.WatchChan {
-	w.rec.record(request{name: "Watcher.Watch", key: key})
+	_ = w.rec.record(request{name: "Watcher.Watch", key: key})
 	w.rec.mu.Lock()
 	f := w.rec.watch
 	w.rec.mu.Unlock()
@@ -424,6 +486,8 @@ func (w *recWatcher) Watch(ctx context.Context, key string, opts ...clientv3.OpO
 }
 
 func (w *recWatcher) RequestProgress(ctx context.Context) error {
-	w.rec.record(request{name: "Watcher.RequestProgress"})
+	if err := w.rec.record(request{name: "Watcher.RequestProgress"}); err != nil {
+		return err
+	}
 	return w.Watcher.RequestProgress(ctx)
 }
