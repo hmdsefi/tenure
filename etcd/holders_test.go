@@ -168,10 +168,10 @@ func (h *logRecorder) warnings() []string {
 // once per key and revision, though two channels see them. The acceptance test's steps were
 // written from the issue's text: the original text is unavailable.
 func TestATETC16WatchHolders(t *testing.T) {
+	e := newEtcd(t)
 	if _, err := NewStore(nil, "/p").WatchHolders(t.Context()); errText(err) != "etcd: nil client" {
 		t.Errorf("WatchHolders of a Store with no client = %s, want etcd: nil client", errText(err))
 	}
-	e := newEtcd(t)
 	ctx := t.Context()
 	logs := &logRecorder{}
 	c, rec := e.client(t)

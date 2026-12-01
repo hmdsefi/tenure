@@ -107,9 +107,9 @@ func TestATREP17EtcdHelper(t *testing.T) {
 
 var prefixForm = regexp.MustCompile(`^/tenure-test/[0-9a-f]{8}$`)
 
-// TestHarness checks the harness on a server: the prefix form, the recorder's requests, reset
-// hook and watch replacement, the wrapped client's working requests, and the deletion of the prefix's keys when
-// the test ends.
+// TestHarness checks the harness on a server: the prefix form, the recorder's requests, reset,
+// hook and watch replacement, the wrapped client's working requests, and the deletion of the
+// prefix's keys when the test ends.
 func TestHarness(t *testing.T) {
 	etcdEndpoints(t)
 	var prefix string
