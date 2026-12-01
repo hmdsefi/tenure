@@ -181,6 +181,7 @@ func TestHarness(t *testing.T) {
 			t.Errorf("hook saw %q", seen)
 		}
 		e.put(t, key, "3")
+		e.put(t, e.prefix+"/a/b", "4")
 		ran = true
 	})
 	if !ran {
