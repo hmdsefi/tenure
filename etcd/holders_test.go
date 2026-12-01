@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/hmdsefi/tenure"
 )
@@ -444,4 +446,59 @@ func TestATETC17WatchCloses(t *testing.T) {
 		}
 		wantRequests(t, "failing read", rec, "KV.Get")
 	})
+}
+
+// requiresLeader reports whether ctx, a watch's context, carries clientv3.WithRequireLeader's
+// metadata.
+func requiresLeader(ctx context.Context) bool {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	return slices.Equal(md.Get(rpctypes.MetadataRequireLeaderKey), []string{rpctypes.MetadataHasLeader})
+}
+
+// TestWatchHoldersGroups checks ETC-400's watch context and ETC-410's grouping on one watch
+// response of two revisions whose events are out of key order: the watch requires a leader; per
+// revision, one value per record whose term key the revision put or deleted, records in the byte
+// order of their holder keys, revisions in order; a holder-key event alone sends nothing. Ending
+// ctx closes the channel though the watch channel stays open.
+func TestWatchHoldersGroups(t *testing.T) {
+	e := newEtcd(t)
+	c, rec := e.client(t)
+	s := NewStore(c, e.prefix)
+	ev := func(typ mvccpb.Event_EventType, key, value string, rev int64) *clientv3.Event {
+		return &clientv3.Event{Type: typ, Kv: &mvccpb.KeyValue{Key: []byte(key), Value: []byte(value), ModRevision: rev}}
+	}
+	put, del := clientv3.EventTypePut, clientv3.EventTypeDelete
+	const r1, r2 = 1 << 40, 1<<40 + 1
+	resp := clientv3.WatchResponse{Events: []*clientv3.Event{
+		ev(del, termKey(e.prefix, "y", 0), "", r1),
+		ev(put, termKey(e.prefix, "x", 2), rv(4, "b/1"), r1),
+		ev(put, holderKey(e.prefix, "x", 1), rv(4, "b/1"), r1),
+		ev(put, termKey(e.prefix, "x", 10), rv(3, "a/1"), r1),
+		ev(del, holderKey(e.prefix, "x", 1), "", r2),
+		ev(put, termKey(e.prefix, "x", 1), clearedValue(5), r2),
+	}}
+	leader := make(chan bool, 1)
+	rec.watchWith(func(_ clientv3.Watcher, ctx context.Context, _ string, _ ...clientv3.OpOption) clientv3.WatchChan {
+		leader <- requiresLeader(ctx)
+		wch := make(chan clientv3.WatchResponse, 1)
+		wch <- resp
+		return wch
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ch := watchHolders(t, s, ctx)
+	if !<-leader {
+		t.Error("the watch does not require a leader")
+	}
+	for i, want := range []tenure.Holding{
+		{Space: "x", Shard: 10, Holder: "a/1", Term: 3, Version: r1},
+		{Space: "x", Shard: 2, Holder: "b/1", Term: 4, Version: r1},
+		{Space: "y", Shard: 0, Version: r1},
+		{Space: "x", Shard: 1, Term: 5, Version: r2},
+	} {
+		nextHolding(t, fmt.Sprintf("value %d", i+1), ch, want)
+	}
+	wantQuiet(t, "after the response", ch, 200*time.Millisecond)
+	cancel()
+	wantClosed(t, "context ended", ch)
 }
