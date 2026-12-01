@@ -5,11 +5,22 @@ package etcd
 
 // The test harness (ETC-800).
 //
+// A test that talks to etcd starts with newEtcd(t), which calls REP-400's helper etcdEndpoints
+// first, so the test skips (or fails, with TENURE_TEST_EXTERNAL=1) when no server is configured.
+// It gets a fresh prefix /tenure-test/<8 lowercase hex>, whose keys are deleted when the test
+// ends, and a raw client:
+//
+//	e := newEtcd(t)
+//	e.prefix             // the test's prefix
+//	e.raw                // a client whose requests are not recorded, for the test's own requests
+//	c, rec := e.client(t)  // a new client whose KV, Lease and Watcher fields record into rec
+//	e.get(t, key)        // the key's current value (nil when absent), through e.raw
+//	e.ttl(t, lease)      // the lease's remaining TTL and its granted TTL, through e.raw
+//
 // The Store and the Members send every request through the KV, Lease and Watcher fields of
 // their client, read at call time, so a test sees each request by replacing those fields with
 // recording wrappers:
 //
-//	rec := &recorder{}
 //	wrap(c, rec)        // replaces c.KV, c.Lease and c.Watcher with wrappers recording into rec
 //	offlineClient(rec)  // a client with no connection whose fields are such wrappers
 //
@@ -17,16 +28,154 @@ package etcd
 // such as "KV.Txn" or "Lease.KeepAliveOnce"; a transaction is recorded at Commit), its key or
 // lease, and a transaction's comparisons and operations:
 //
-//	rec.requests()  the recorded requests, in the order they started
-//	rec.names()     their names
-//	rec.count()     how many there are
+//	rec.requests()   the recorded requests, in the order they started
+//	rec.names()      their names
+//	rec.count()      how many there are
+//	rec.reset()      forgets them
+//	rec.onRequest(f) calls f(r) after recording each later request r and before sending it, on
+//	                 the caller's goroutine; f may block or write through e.raw, for example a
+//	                 key before each commit (r.name "KV.Txn" with a put in r.then). nil removes it.
+//
+// Clients dial with a 5 s timeout and log nothing. Every client is closed when the test ends.
+// Timing T is the timing of the tests.
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"os"
+	"strings"
 	"sync"
+	"testing"
+	"time"
 
+	"go.etcd.io/etcd/api/v3/mvccpb"
 	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
+
+	"github.com/hmdsefi/tenure/core"
 )
+
+// The environment variables of REP-400.
+const (
+	envEtcd     = "TENURE_TEST_ETCD"
+	envExternal = "TENURE_TEST_EXTERNAL"
+)
+
+// T is the timing of the tests (ETC-800).
+var T = core.Timing{
+	LeaseDuration: 3 * time.Second,
+	RenewDeadline: 2 * time.Second,
+	RetryPeriod:   500 * time.Millisecond,
+	SlotGrace:     3 * time.Second,
+}
+
+// dialTimeout bounds how long a test's client dials etcd.
+const dialTimeout = 5 * time.Second
+
+// etcdEndpoints returns the client endpoints of the tests' etcd server, from the
+// comma-separated TENURE_TEST_ETCD (REP-400). It fails the test when TENURE_TEST_EXTERNAL is
+// neither empty, 0 nor 1, returns the endpoints when the variable is set, fails the test when it
+// is not set and TENURE_TEST_EXTERNAL=1, and skips the test otherwise.
+func etcdEndpoints(t testing.TB) []string {
+	t.Helper()
+	external := os.Getenv(envExternal)
+	if external != "" && external != "0" && external != "1" {
+		t.Fatalf("invalid %s=%q: want 0 or 1", envExternal, external)
+	}
+	if v := os.Getenv(envEtcd); v != "" {
+		return strings.Split(v, ",")
+	}
+	if external == "1" {
+		t.Fatalf("%s is not set and %s=1", envEtcd, envExternal)
+	}
+	t.Skipf("%s is not set; this test needs an etcd server (see .github/CONTRIBUTING.md)", envEtcd)
+	return nil
+}
+
+// randomHex returns 8 random lower-case hex digits.
+func randomHex() string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b) // never fails
+	return hex.EncodeToString(b)
+}
+
+// testEtcd is one test's prefix on the server.
+type testEtcd struct {
+	// endpoints are the server's endpoints.
+	endpoints []string
+	// prefix is the test's prefix, /tenure-test/<8 hex>; its keys are deleted when the test ends.
+	prefix string
+	// raw is a client whose requests are not recorded.
+	raw *clientv3.Client
+}
+
+// newEtcd calls etcdEndpoints first, so the test skips or fails without a server, then returns
+// a fresh prefix and a raw client. The prefix's keys are deleted when the test ends.
+func newEtcd(t testing.TB) *testEtcd {
+	t.Helper()
+	e := &testEtcd{endpoints: etcdEndpoints(t), prefix: "/tenure-test/" + randomHex()}
+	e.raw = e.dial(t)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := e.raw.Delete(ctx, e.prefix+"/", clientv3.WithPrefix()); err != nil {
+			t.Errorf("delete the keys of %s: %v", e.prefix, err)
+		}
+	})
+	return e
+}
+
+// dial returns a new client of the server, closed when the test ends.
+func (e *testEtcd) dial(t testing.TB) *clientv3.Client {
+	t.Helper()
+	c, err := clientv3.New(clientv3.Config{Endpoints: e.endpoints, DialTimeout: dialTimeout, Logger: zap.NewNop()})
+	if err != nil {
+		t.Fatalf("connect to %s=%s: %v", envEtcd, strings.Join(e.endpoints, ","), err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+// client returns a new client of the server whose KV, Lease and Watcher fields record into a new
+// recorder, and that recorder. The client is closed when the test ends.
+func (e *testEtcd) client(t testing.TB) (*clientv3.Client, *recorder) {
+	t.Helper()
+	rec := &recorder{}
+	return wrap(e.dial(t), rec), rec
+}
+
+// get returns the key's current key-value through the raw client, nil when it is absent.
+func (e *testEtcd) get(t testing.TB, key string) *mvccpb.KeyValue {
+	t.Helper()
+	resp, err := e.raw.Get(context.Background(), key)
+	if err != nil {
+		t.Fatalf("get %s: %v", key, err)
+	}
+	if len(resp.Kvs) == 0 {
+		return nil
+	}
+	return resp.Kvs[0]
+}
+
+// put puts key with value v and options opts through the raw client.
+func (e *testEtcd) put(t testing.TB, key, v string, opts ...clientv3.OpOption) {
+	t.Helper()
+	if _, err := e.raw.Put(context.Background(), key, v, opts...); err != nil {
+		t.Fatalf("put %s: %v", key, err)
+	}
+}
+
+// ttl returns the lease's remaining TTL, in whole seconds as etcd reports it, -1 when etcd does
+// not have the lease, and its granted TTL, through the raw client.
+func (e *testEtcd) ttl(t testing.TB, lease clientv3.LeaseID) (remaining, granted int64) {
+	t.Helper()
+	resp, err := e.raw.TimeToLive(context.Background(), lease)
+	if err != nil {
+		t.Fatalf("TimeToLive of lease %016x: %v", int64(lease), err)
+	}
+	return resp.TTL, resp.GrantedTTL
+}
 
 // request is one request a wrapped client sent, as its wrapper saw it before sending it.
 type request struct {
@@ -45,13 +194,18 @@ type request struct {
 type recorder struct {
 	mu   sync.Mutex
 	reqs []request
+	hook func(r request)
 }
 
-// record records r.
+// record records req, then calls the hook, if any, before the wrapper sends req.
 func (r *recorder) record(req request) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.reqs = append(r.reqs, req)
+	hook := r.hook
+	r.mu.Unlock()
+	if hook != nil {
+		hook(req)
+	}
 }
 
 // requests returns the recorded requests, in the order they started.
@@ -75,6 +229,21 @@ func (r *recorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.reqs)
+}
+
+// reset forgets the recorded requests.
+func (r *recorder) reset() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reqs = nil
+}
+
+// onRequest makes f run after each later request is recorded and before it is sent, on the
+// goroutine that sends it. nil removes it.
+func (r *recorder) onRequest(f func(req request)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.hook = f
 }
 
 // wrap replaces the KV, Lease and Watcher fields of c with wrappers of them that record into

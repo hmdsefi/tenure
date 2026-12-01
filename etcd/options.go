@@ -28,6 +28,12 @@ type config struct {
 	logger *slog.Logger
 }
 
+// kv returns the client's KV field, read now: every KV request goes through it.
+func (c *config) kv() clientv3.KV { return c.client.KV }
+
+// lease returns the client's Lease field, read now: every Lease request goes through it.
+func (c *config) lease() clientv3.Lease { return c.client.Lease }
+
 // newConfig checks client, prefix and opts in ETC-010's order and keeps the first problem as
 // err.
 func newConfig(client *clientv3.Client, prefix string, opts []Option) config {

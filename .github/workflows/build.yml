@@ -415,6 +415,53 @@ jobs:
         if: failure()
         run: docker logs --tail 200 postgres || true
 
+  etcd:
+    name: etcd ${{ matrix.etcd }} on a container
+    strategy:
+      fail-fast: false
+      matrix:
+        etcd: ['v3.5.35', 'v3.6.16']
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: etcd/go.mod
+          cache-dependency-path: etcd/go.sum
+      - name: start etcd ${{ matrix.etcd }}
+        env:
+          ETCD_VERSION: ${{ matrix.etcd }}
+        run: |
+          docker run -d --name etcd -p 2379:2379 "quay.io/coreos/etcd:$ETCD_VERSION" /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379
+          timeout 120 sh -c 'until curl -fsS http://127.0.0.1:2379/health; do sleep 1; done'
+      - name: test the etcd module on etcd ${{ matrix.etcd }}
+        env:
+          TENURE_TEST_EXTERNAL: '1'
+          TENURE_TEST_ETCD: 'http://127.0.0.1:2379'
+        run: |
+          set -o pipefail
+          go -C etcd test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/etcd-test.log"
+      - name: no etcd test skipped
+        # The only skips allowed are the storetest cases that need Advance or SetWall, which a
+        # real server's clock cannot offer, and membershiptest's Propagation/Estimate, as Members
+        # does not estimate.
+        # go test -v names the test before each line it logs, so a skip message belongs to the
+        # last test named.
+        run: |
+          awk '
+            /^ *=== (RUN|NAME|CONT|PAUSE) / { current = $3 }
+            /: storetest: fixture has no (Advance|SetWall)$/ { allowed[current] = 1 }
+            /: membershiptest: membership does not implement tenure\.PropagationEstimator$/ { allowed[current] = 1 }
+            /^ *--- SKIP: / && !allowed[$3] { print "unexpected skip: " $0; bad = 1 }
+            END { exit bad }
+          ' "$RUNNER_TEMP/etcd-test.log"
+      - name: server log after a failure
+        if: failure()
+        run: docker logs --tail 200 etcd || true
+
   examples-k8s:
     name: examples on kind
     runs-on: ubuntu-latest

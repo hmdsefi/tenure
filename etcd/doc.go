@@ -28,8 +28,9 @@
 // loses. KeepAlive opens a session, revoking the lease of every other session of the same member
 // ID first, and then renews its lease with one keep-alive request each time. A session is lost
 // for good once etcd no longer has its lease, or once its holder has not renewed it within
-// LeaseDuration after sending its latest renewal; CloseSession revokes the lease and ends the
-// session for good.
+// LeaseDuration after sending its latest renewal. CloseSession revokes the lease, clears the
+// holder from the shard records that still name it, keeping their terms, and ends the session
+// for good in its Store.
 //
 // So expiry is measured on one clock, the etcd leader's monotonic clock, which counts a lease
 // for at least LeaseDuration from when the leader processed its grant or renewal, while the
