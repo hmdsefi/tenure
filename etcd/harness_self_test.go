@@ -4,6 +4,7 @@
 package etcd
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"runtime"
@@ -107,7 +108,7 @@ func TestATREP17EtcdHelper(t *testing.T) {
 var prefixForm = regexp.MustCompile(`^/tenure-test/[0-9a-f]{8}$`)
 
 // TestHarness checks the harness on a server: the prefix form, the recorder's requests, reset
-// and hook, the wrapped client's working requests, and the deletion of the prefix's keys when
+// hook and watch replacement, the wrapped client's working requests, and the deletion of the prefix's keys when
 // the test ends.
 func TestHarness(t *testing.T) {
 	etcdEndpoints(t)
@@ -180,7 +181,38 @@ func TestHarness(t *testing.T) {
 		if !slices.Equal(seen, []string{"KV.Delete"}) {
 			t.Errorf("hook saw %q", seen)
 		}
-		e.put(t, key, "3")
+
+		// watchWith replaces a watch's channel, and gets the inner Watcher and the watch's ctx.
+		rec.reset()
+		fake := make(chan clientv3.WatchResponse)
+		close(fake)
+		var inner clientv3.Watcher
+		rec.watchWith(func(w clientv3.Watcher, wctx context.Context, k string, _ ...clientv3.OpOption) clientv3.WatchChan {
+			inner = w
+			if wctx != ctx || k != key {
+				t.Errorf("watchWith got %v and %q, want the test's ctx and %q", wctx, k, key)
+			}
+			return fake
+		})
+		if wch := c.Watch(ctx, key); wch != fake {
+			t.Error("Watch with watchWith set did not return the replacement channel")
+		}
+		rec.watchWith(nil)
+		if inner == nil || inner == c.Watcher {
+			t.Errorf("watchWith got the Watcher %v, want the wrapped one", inner)
+		}
+		put, err := e.raw.Put(ctx, key, "3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		wctx, cancel := context.WithCancel(ctx)
+		wch := c.Watch(wctx, key, clientv3.WithRev(put.Header.Revision))
+		if resp := <-wch; len(resp.Events) != 1 || string(resp.Events[0].Kv.Value) != "3" {
+			t.Errorf("watch after watchWith(nil) got %+v, want the put of 3", resp)
+		}
+		cancel()
+		wantRequests(t, "watchWith", rec, "Watcher.Watch", "Watcher.Watch")
+
 		e.put(t, e.prefix+"/a/b", "4")
 		ran = true
 	})

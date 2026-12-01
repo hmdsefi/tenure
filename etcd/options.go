@@ -34,6 +34,9 @@ func (c *config) kv() clientv3.KV { return c.client.KV }
 // lease returns the client's Lease field, read now: every Lease request goes through it.
 func (c *config) lease() clientv3.Lease { return c.client.Lease }
 
+// watcher returns the client's Watcher field, read now: every watch goes through it.
+func (c *config) watcher() clientv3.Watcher { return c.client.Watcher }
+
 // newConfig checks client, prefix and opts in ETC-010's order and keeps the first problem as
 // err.
 func newConfig(client *clientv3.Client, prefix string, opts []Option) config {
