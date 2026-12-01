@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -857,4 +858,218 @@ func TestAcquireAdoptsSession(t *testing.T) {
 		t.Errorf("renewed lease %016x, want %016x", int64(got), int64(lease))
 	}
 	wantHeld(t, s, "a/1", 1, "b/1", T.RetryPeriod)
+}
+
+// TestConfirmClearedRecords checks ETC-250 and ETC-260 on records whose holder key is gone:
+// Confirm reads the term key too, so a released record reads with no holder at its term, and a
+// record whose holder's lease ended still names that holder, each as Holdings shows it; and a
+// session key with no lease is no session to adopt.
+func TestConfirmClearedRecords(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, _ := e.client(t)
+	s := NewStore(c, e.prefix)
+	keepAlive(t, s, "a/1", T)
+	keepAlive(t, s, "b/1", T)
+	ta := acquire(t, s, "a/1", "x", 0)
+	release(t, s, "a/1", "x", 0, ta)
+	tb := acquire(t, s, "b/1", "x", 1)
+	if _, err := e.raw.Revoke(ctx, e.sessionLease(t, "b/1")); err != nil {
+		t.Fatal(err)
+	}
+	e.wantKeys(t, "cleared", "x", 0, "", clientv3.NoLease, clearedValue(ta))
+	e.wantKeys(t, "expired", "x", 1, "", clientv3.NoLease, rv(tb, "b/1"))
+	hs, err := s.Holdings(ctx, "x")
+	if err != nil || len(hs) != 2 {
+		t.Fatalf("Holdings(x) = %+v, %v, want two records", hs, err)
+	}
+	for i, want := range []tenure.Holding{
+		{Space: "x", Shard: 0, Holder: "", Term: ta, Version: hs[0].Version},
+		{Space: "x", Shard: 1, Holder: "b/1", Term: tb, Version: hs[1].Version},
+	} {
+		if hs[i] != want || want.Version == 0 {
+			t.Errorf("Holdings(x)[%d] = %+v, want %+v with a version", i, hs[i], want)
+		}
+		if got, err := s.Confirm(ctx, "a/1", "x", want.Shard, 1); err != nil || got != hs[i] {
+			t.Errorf("Confirm(a/1, x, %d) = %+v, %v, want %+v", want.Shard, got, err, hs[i])
+		}
+	}
+
+	// A session key with no lease: no session.
+	e.put(t, sessionKey(e.prefix, "n/1"), sessionValue)
+	_, err = NewStore(e.raw, e.prefix).Acquire(ctx, "n/1", "x", 2)
+	wantLost(t, "Acquire with a session key of no lease", err, `etcd: session "n/1" lost: no session key: tenure: session lost`)
+	_, err = NewStore(e.raw, e.prefix).Confirm(ctx, "n/1", "x", 0, 1)
+	wantLost(t, "Confirm with a session key of no lease", err, `etcd: session "n/1" lost: no session key: tenure: session lost`)
+	e.wantKeys(t, "no session", "x", 2, "", clientv3.NoLease, "")
+}
+
+// zeroTTL wraps a Lease so that TimeToLive reports every lease etcd has with a TTL of 0, as etcd
+// reports a lease with under a second left, and then calls after, when set, with the number of
+// such reports so far.
+type zeroTTL struct {
+	clientv3.Lease
+	reports atomic.Int64
+	after   func(n int64)
+}
+
+func (l *zeroTTL) TimeToLive(ctx context.Context, id clientv3.LeaseID, opts ...clientv3.LeaseOption) (*clientv3.LeaseTimeToLiveResponse, error) {
+	resp, err := l.Lease.TimeToLive(ctx, id, opts...)
+	if err != nil || resp.TTL < 0 {
+		return resp, err
+	}
+	resp.TTL = 0
+	if n := l.reports.Add(1); l.after != nil {
+		l.after(n)
+	}
+	return resp, nil
+}
+
+// TestAcquireCommitRaces checks ETC-200 against writes that land between Acquire's read and its
+// commit, and ETC-110's adoption against changes to the Store's own state during the read: a
+// holder key alone, with the term key unchanged, fails the commit, and Acquire refuses on the
+// failed commit's results; a known session whose key has another lease is lost with no commit
+// and no revocation of that other lease; an adoption yields to an end of the holder, and agrees
+// with an open of the same lease, during its read.
+func TestAcquireCommitRaces(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, rec := e.client(t)
+	s := NewStore(c, e.prefix)
+	keepAlive(t, s, "a/1", T)
+	isCommit := func(r request) bool { return r.name == "KV.Txn" && len(r.then) > 0 && r.then[0].IsPut() }
+
+	// A holder key of another holder, on a lease of its own, appears alone before the commit.
+	g, err := e.raw.Grant(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.onRequest(func(r request) {
+		if isCommit(r) {
+			rec.onRequest(nil)
+			e.put(t, holderKey(e.prefix, "x", 0), rv(5, "z/1"), clientv3.WithLease(g.ID))
+		}
+	})
+	rec.reset()
+	wantHeld(t, s, "a/1", 0, "z/1", T.RetryPeriod)
+	wantRequests(t, "holder key alone", rec, "KV.Txn", "KV.Txn", "Lease.TimeToLive")
+	e.wantKeys(t, "holder key alone", "x", 0, rv(5, "z/1"), g.ID, "")
+
+	// b/1's lease ends and another Store opens b/1 anew: the key has another lease.
+	keepAlive(t, s, "b/1", T)
+	leaseB := e.sessionLease(t, "b/1")
+	if _, err := e.raw.Revoke(ctx, leaseB); err != nil {
+		t.Fatal(err)
+	}
+	co, _ := e.client(t)
+	o := NewStore(co, e.prefix)
+	keepAlive(t, o, "b/1", T)
+	newB := e.sessionLease(t, "b/1")
+	rec.reset()
+	_, err = s.Acquire(ctx, "b/1", "x", 1)
+	wantLost(t, "session key on another lease", err, fmt.Sprintf(`etcd: session "b/1" lost: lease %016x not found: tenure: session lost`, int64(leaseB)))
+	wantRequests(t, "session key on another lease", rec, "KV.Txn")
+	e.wantKeys(t, "session key on another lease", "x", 1, "", clientv3.NoLease, "")
+	if ttl, _ := e.ttl(t, newB); ttl <= 0 {
+		t.Errorf("the other Store's lease of b/1 has TTL %d, want it alive", ttl)
+	}
+	keepAlive(t, o, "b/1", T)
+
+	// The holder ends here while an adopting Acquire reads: it stays ended.
+	keepAlive(t, o, "c/1", T)
+	ca, arec := e.client(t)
+	adopter := NewStore(ca, e.prefix)
+	arec.onRequest(func(request) {
+		arec.onRequest(nil)
+		adopter.end("c/1")
+	})
+	_, err = adopter.Acquire(ctx, "c/1", "x", 2)
+	wantLost(t, "ended during the adoption", err, `etcd: session "c/1" ended: tenure: session lost`)
+	wantRequests(t, "ended during the adoption", arec, "KV.Txn")
+	e.wantKeys(t, "ended during the adoption", "x", 2, "", clientv3.NoLease, "")
+
+	// The holder opens here, adopting the same lease, while an adopting Acquire reads: granted.
+	keepAlive(t, o, "d/1", T)
+	leaseD := e.sessionLease(t, "d/1")
+	arec.onRequest(func(request) {
+		arec.onRequest(nil)
+		keepAlive(t, adopter, "d/1", T)
+	})
+	term := acquire(t, adopter, "d/1", "x", 3)
+	e.wantKeys(t, "opened during the adoption", "x", 3, rv(term, "d/1"), leaseD, rv(term, "d/1"))
+	wantHeld(t, adopter, "d/1", 0, "z/1", T.RetryPeriod)
+}
+
+// TestAcquireExpiryWait checks ETC-230's bounds with a Lease whose TimeToLive reports every lease
+// with a TTL of 0: the wait ends after at most 2 s with the refusal, never a grant, reading every
+// 100 ms; it returns ctx's error as soon as ctx ends, with no further request; and every round
+// runs the local check again, so a holder whose LeaseDuration passes while it waits is lost.
+func TestAcquireExpiryWait(t *testing.T) {
+	e := newEtcd(t)
+	ctx := t.Context()
+	c, rec := e.client(t)
+	ttl := &zeroTTL{Lease: c.Lease}
+	c.Lease = ttl
+	var offset atomic.Int64
+	s := NewStore(c, e.prefix)
+	s.now = func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }
+	keepAlive(t, s, "a/1", T)
+	g, err := e.raw.Grant(ctx, 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.put(t, holderKey(e.prefix, "x", 0), rv(5, "z/1"), clientv3.WithLease(g.ID))
+	e.put(t, termKey(e.prefix, "x", 0), rv(5, "z/1"))
+	before := e.holding(t, "x", 0)
+
+	// Bounded: refused after at most 2 s, having read again every 100 ms.
+	rec.reset()
+	start := time.Now()
+	wantHeld(t, s, "a/1", 0, "z/1", T.RetryPeriod)
+	if d := time.Since(start); d < expiryWait-2*expiryPoll || d > expiryWait+time.Second {
+		t.Errorf("the refusal came after %v, want about %v", d, expiryWait)
+	}
+	names := rec.names()
+	if n := len(names); n < 24 || n > 2*int(expiryWait/expiryPoll) {
+		t.Errorf("%d requests while waiting, want a read and a TimeToLive every %v for %v: %q", n, expiryPoll, expiryWait, names)
+	}
+	for i, name := range names {
+		if want := []string{"KV.Txn", "Lease.TimeToLive"}[i%2]; name != want {
+			t.Errorf("request %d is %s, want %s: %q", i, name, want, names)
+			break
+		}
+	}
+	if got := e.holding(t, "x", 0); got != before {
+		t.Errorf("record after the wait %+v, want %+v", got, before)
+	}
+	keepAlive(t, s, "a/1", T)
+
+	// ctx ends while Acquire waits: its error at once, with no further request.
+	callCtx, cancel := context.WithCancel(ctx)
+	ttl.reports.Store(0)
+	ttl.after = func(n int64) {
+		if n == 2 {
+			cancel()
+		}
+	}
+	rec.reset()
+	_, err = s.Acquire(callCtx, "a/1", "x", 0)
+	ttl.after = nil
+	cancel()
+	wantErr(t, "canceled while waiting", err, "context canceled")
+	wantRequests(t, "canceled while waiting", rec, "KV.Txn", "Lease.TimeToLive", "KV.Txn", "Lease.TimeToLive")
+
+	// a/1's LeaseDuration passes on the Store's clock while it waits: lost in the next round.
+	keepAlive(t, s, "a/1", T)
+	lease := e.sessionLease(t, "a/1")
+	ttl.after = func(int64) { offset.Store(int64(T.LeaseDuration)) }
+	rec.reset()
+	_, err = s.Acquire(ctx, "a/1", "x", 0)
+	ttl.after = nil
+	wantLost(t, "lost while waiting", err, `etcd: session "a/1" lost: not renewed for 3s: tenure: session lost`)
+	wantRequests(t, "lost while waiting", rec, "KV.Txn", "Lease.TimeToLive", "Lease.Revoke")
+	e.wantGone(t, "a/1", lease)
+	if got := e.holding(t, "x", 0); got != before {
+		t.Errorf("record after the loss %+v, want %+v", got, before)
+	}
 }
