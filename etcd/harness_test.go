@@ -36,6 +36,11 @@ package etcd
 //	                 the caller's goroutine; f may block or write through e.raw, for example a
 //	                 key before each commit (r.name "KV.Txn" with a put in r.then). nil removes it.
 //
+// The KV wrapper of AT-ETC-09 is such a hook: e.injectBeforeCommit(t, rec, key, v) puts key
+// through e.raw before each later transaction of rec's clients that has a put among its
+// operations commits, as a writer racing the Store would, and returns a function that reports
+// how many puts it made; rec.onRequest(nil) stops it.
+//
 // Clients dial with a 5 s timeout and log nothing. Every client is closed when the test ends.
 // Timing T is the timing of the tests.
 
@@ -44,8 +49,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -164,6 +171,26 @@ func (e *testEtcd) put(t testing.TB, key, v string, opts ...clientv3.OpOption) {
 	if _, err := e.raw.Put(context.Background(), key, v, opts...); err != nil {
 		t.Fatalf("put %s: %v", key, err)
 	}
+}
+
+// injectBeforeCommit makes rec put key with value v through the raw client before each later
+// transaction of rec's clients that has a put among its operations commits (the KV wrapper of
+// AT-ETC-09). It returns a function that reports how many puts it made. rec.onRequest(nil)
+// stops it.
+func (e *testEtcd) injectBeforeCommit(t testing.TB, rec *recorder, key, v string) func() int {
+	t.Helper()
+	var n atomic.Int64
+	rec.onRequest(func(r request) {
+		if r.name != "KV.Txn" || !slices.ContainsFunc(r.then, clientv3.Op.IsPut) {
+			return
+		}
+		if _, err := e.raw.Put(context.Background(), key, v); err != nil {
+			t.Errorf("inject a put of %s: %v", key, err)
+			return
+		}
+		n.Add(1)
+	})
+	return func() int { return int(n.Load()) }
 }
 
 // ttl returns the lease's remaining TTL, in whole seconds as etcd reports it, -1 when etcd does
