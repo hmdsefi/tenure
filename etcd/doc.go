@@ -74,13 +74,20 @@
 // # Membership
 //
 // A Members that joined keeps its member record, the same JSON document the Kubernetes adapter
-// uses, in a member key attached to a lease of its own, separate from store sessions: Join knows
-// the member ID but not the holder, and a process that only routes publishes nothing. The
-// client's keep-alive stream renews the lease; when the lease is lost before Leave, the Members
-// writes its key again with a new lease, retrying every RetryPeriod of WithTiming's Timing until
-// it succeeds. Watch works with or without Join: it reads the group's members and slots once,
-// then follows them with an etcd watch, and delivers a view only when the members or the slots
-// differ from the latest view.
+// uses, in a member key attached to an etcd lease of its own, of LeaseDuration rounded up to a
+// whole second, separate from store sessions: Join knows the member ID but not the holder, and a
+// process that only routes publishes nothing. The client's keep-alive stream renews the lease,
+// and the Members watches its own key. When the lease is lost or the key deleted before Leave,
+// the Members writes its key again with a new lease at once, and then every RetryPeriod of
+// WithTiming's Timing until it succeeds, logging each failure at Warn. A member whose process
+// stops leaves the group when its lease expires, LeaseDuration after its latest renewal.
+//
+// Watch works with or without Join: it reads the group's members and slots in one transaction,
+// then follows them with etcd watches from that read's revision while a channel is open, and
+// reads them again after a watch fails. A view comes only when the members or the slots differ
+// from the latest view. Leave revokes the lease, which deletes the key, delivers a view without
+// the member to every open channel, closes them and stops every goroutine of the Members before
+// it returns.
 //
 // # Configuration
 //

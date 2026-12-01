@@ -5,6 +5,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"runtime"
@@ -107,9 +108,12 @@ func TestATREP17EtcdHelper(t *testing.T) {
 
 var prefixForm = regexp.MustCompile(`^/tenure-test/[0-9a-f]{8}$`)
 
+// errFake is the error of a replaced request.
+var errFake = errors.New("fake")
+
 // TestHarness checks the harness on a server: the prefix form, the recorder's requests, reset,
-// hook and watch replacement, the wrapped client's working requests, and the deletion of the
-// prefix's keys when the test ends.
+// hook, failures, watch replacement and keep-alive replacement, the wrapped client's working
+// requests, and the deletion of the prefix's keys when the test ends.
 func TestHarness(t *testing.T) {
 	etcdEndpoints(t)
 	var prefix string
@@ -212,6 +216,54 @@ func TestHarness(t *testing.T) {
 		}
 		cancel()
 		wantRequests(t, "watchWith", rec, "Watcher.Watch", "Watcher.Watch")
+
+		// keepAliveWith replaces a keep-alive's channel and error, and gets the inner Lease.
+		rec.reset()
+		var innerLease clientv3.Lease
+		rec.keepAliveWith(func(l clientv3.Lease, kctx context.Context, id clientv3.LeaseID) (<-chan *clientv3.LeaseKeepAliveResponse, error) {
+			innerLease = l
+			if kctx != ctx || id != lease.ID {
+				t.Errorf("keepAliveWith got %v and lease %016x, want the test's ctx and %016x", kctx, int64(id), int64(lease.ID))
+			}
+			return nil, errFake
+		})
+		if kch, err := c.KeepAlive(ctx, lease.ID); kch != nil || err != errFake {
+			t.Errorf("KeepAlive with keepAliveWith set = %v, %v, want nil, %v", kch, err, errFake)
+		}
+		rec.keepAliveWith(nil)
+		if innerLease == nil || innerLease == c.Lease {
+			t.Errorf("keepAliveWith got the Lease %v, want the wrapped one", innerLease)
+		}
+		kctx, kcancel := context.WithCancel(ctx)
+		kch, err := c.KeepAlive(kctx, lease.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp := <-kch; resp == nil || resp.ID != lease.ID {
+			t.Errorf("keep-alive after keepAliveWith(nil) got %+v, want a renewal of %016x", resp, int64(lease.ID))
+		}
+		kcancel()
+		wantRequests(t, "keepAliveWith", rec, "Lease.KeepAlive", "Lease.KeepAlive")
+
+		// failWith fails the requests it names, without sending them.
+		rec.reset()
+		rec.failWith(func(r request) error {
+			if r.name == "KV.Put" {
+				return errFake
+			}
+			return nil
+		})
+		if _, err := c.Put(ctx, key, "failed"); err != errFake {
+			t.Errorf("Put with failWith set = %v, want %v", err, errFake)
+		}
+		if _, err := c.Get(ctx, key); err != nil {
+			t.Errorf("Get with failWith set for puts = %v, want nil", err)
+		}
+		rec.failWith(nil)
+		if kv := e.get(t, key); kv == nil || string(kv.Value) != "3" {
+			t.Errorf("key after a failed Put = %v, want 3", kv)
+		}
+		wantRequests(t, "failWith", rec, "KV.Put", "KV.Get")
 
 		e.put(t, e.prefix+"/a/b", "4")
 		ran = true
