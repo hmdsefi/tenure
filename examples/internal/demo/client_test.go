@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -290,4 +291,39 @@ type countingTransport struct {
 func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	c.sends.Add(1)
 	return c.base.RoundTrip(r)
+}
+
+// TestClientClosesIdleConnections checks that the Client's default transport closes a
+// connection it no longer uses after IdleConnTimeout, itself, rather than keeping it for a server
+// to close under a later request.
+func TestClientClosesIdleConnections(t *testing.T) {
+	closed := make(chan time.Time, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, st http.ConnState) {
+		if st == http.StateClosed {
+			select {
+			case closed <- time.Now():
+			default:
+			}
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	c := &demo.Client{Router: routerTo(t, srv.Listener.Addr().String()), Space: "orders"}
+	res, err := c.Post(testCtx(t, 10*time.Second), srv.URL+"/orders", "k", []byte(`{}`))
+	if err != nil || res.Status != http.StatusOK {
+		t.Fatalf("Client.Post = %+v, %v; want 200", res, err)
+	}
+	sent := time.Now()
+	select {
+	case at := <-closed:
+		if idle := at.Sub(sent); idle < demo.IdleConnTimeout/2 {
+			t.Errorf("the connection closed %v after the answer, want about %v", idle, demo.IdleConnTimeout)
+		}
+	case <-time.After(5 * demo.IdleConnTimeout):
+		t.Fatalf("the connection is still open %v after the answer, want closed after %v", 5*demo.IdleConnTimeout, demo.IdleConnTimeout)
+	}
 }

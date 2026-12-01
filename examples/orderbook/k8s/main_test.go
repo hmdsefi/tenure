@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/hmdsefi/tenure"
+	"github.com/hmdsefi/tenure/examples/internal/demo"
 	"github.com/hmdsefi/tenure/examples/internal/fencedb"
 	"github.com/hmdsefi/tenure/examples/internal/orderbook"
 	"github.com/hmdsefi/tenure/routehttp"
@@ -359,5 +360,14 @@ func TestStopKeepsIdleConnections(t *testing.T) {
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("serve did not return after its context ended")
+	}
+}
+
+// TestClientIdleShorterThanLinger checks that the demo client, which the orderbook's client pods
+// send through, closes its idle connections before a stopping pod shuts down its HTTP server and
+// closes the ones left idle: demo.IdleConnTimeout is shorter than lingerTimeout.
+func TestClientIdleShorterThanLinger(t *testing.T) {
+	if demo.IdleConnTimeout >= lingerTimeout {
+		t.Errorf("demo.IdleConnTimeout %v, lingerTimeout %v: want the client's idle timeout shorter", demo.IdleConnTimeout, lingerTimeout)
 	}
 }

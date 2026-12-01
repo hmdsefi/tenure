@@ -146,10 +146,17 @@ func (c *Client) routed(fallback string) *http.Client {
 // 30 s for the one connect. Inside a cluster a connect takes well under a millisecond.
 const connectTimeout = 2 * time.Second
 
+// IdleConnTimeout is how long the default transport keeps a connection that has gone idle. A
+// stopping server closes the connections left idle once it shuts down, and a request the client
+// sends on one just then loses its answer; the client closes them first, itself, when this is
+// shorter than the time a stopping server keeps answering. The orderbook's pod keeps answering
+// for 2 s after its node is closed, and its tests check that this is shorter.
+const IdleConnTimeout = time.Second
+
 // defaultBase returns what routehttp.Transport uses when its Base is nil: a clone of
 // http.DefaultTransport that keeps up to 256 idle connections per member and attempts HTTP/2,
-// except that each connect gives up after connectTimeout. The Client makes it itself because it
-// wraps it to count sends.
+// except that each connect gives up after connectTimeout and an idle connection is closed after
+// IdleConnTimeout. The Client makes it itself because it wraps it to count sends.
 func defaultBase() http.RoundTripper {
 	d, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
@@ -159,6 +166,7 @@ func defaultBase() http.RoundTripper {
 	b.MaxIdleConnsPerHost = 256
 	b.ForceAttemptHTTP2 = true
 	b.DialContext = (&net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}).DialContext
+	b.IdleConnTimeout = IdleConnTimeout
 	return b
 }
 
