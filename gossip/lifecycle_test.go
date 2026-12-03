@@ -228,8 +228,14 @@ func TestViewVersions(t *testing.T) {
 		got, _ := find(v, "m1")
 		return got.Addr == "10.0.0.9:7000"
 	})
-	next("m1 out with data that does not decode", []byte{0}, hasIDs("m0"))
-	next("m1 back", gossip.EncodeMember(m1), hasIDs("m0", "m1"))
+	// Data that does not decode is rejected: m1 keeps its last data and no view comes. The next
+	// change must then come with the next Version.
+	raw.set(t, []byte{0})
+	m1.Addr = "10.0.0.10:7000"
+	next("m1 at another Addr after data that does not decode", gossip.EncodeMember(m1), func(v core.View) bool {
+		got, _ := find(v, "m1")
+		return got.Addr == "10.0.0.10:7000"
+	})
 }
 
 // rawNode is a bare memberlist node whose metadata a test sets.
@@ -285,7 +291,7 @@ func (n *rawNode) LocalState(bool) []byte          { return nil }
 func (n *rawNode) MergeRemoteState([]byte, bool)   {}
 
 // TestInvalidNodeLeftOut checks that a node whose ID is not a valid member ID is left out of the
-// views, with a debug record, though its metadata decodes.
+// views, though its metadata decodes: memberlist rejects it and records why.
 func TestInvalidNodeLeftOut(t *testing.T) {
 	rec := newRecorder(slog.LevelDebug)
 	cfg := testConfig()
@@ -296,7 +302,7 @@ func TestInvalidNodeLeftOut(t *testing.T) {
 	newRawNode(t, "a/b", a.GossipAddr(), gossip.EncodeMember(member("m1")))
 	deadline := time.Now().Add(settle)
 	for !slices.ContainsFunc(rec.lines(), func(l string) bool {
-		return strings.HasPrefix(l, "DEBUG gossip: node left out of the views component=gossip node=a/b err=")
+		return strings.HasPrefix(l, "WARN ignoring alive message for 'a/b': core: invalid member: ")
 	}) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no record of a/b left out within %v; records %q", settle, rec.lines())

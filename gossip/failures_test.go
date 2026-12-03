@@ -5,8 +5,6 @@ package gossip_test
 
 import (
 	"context"
-	"io"
-	"log"
 	"log/slog"
 	"net"
 	"slices"
@@ -266,37 +264,6 @@ func TestATGSP16RestartAfterLeave(t *testing.T) {
 	waitView(t, mustWatch(t, restarted), "m0 and m1 on the restarted m1", hasMember("m1", "restarted", "m0", "m1"))
 }
 
-// rawMeta is a Delegate with fixed metadata.
-type rawMeta []byte
-
-func (d rawMeta) NodeMeta(int) []byte           { return d }
-func (rawMeta) NotifyMsg([]byte)                {}
-func (rawMeta) GetBroadcasts(int, int) [][]byte { return nil }
-func (rawMeta) LocalState(bool) []byte          { return nil }
-func (rawMeta) MergeRemoteState([]byte, bool)   {}
-
-// rawNode starts a memberlist instance named name with metadata meta, not a Membership, and joins
-// it through seed.
-func rawNode(t *testing.T, name string, meta []byte, seed string) {
-	t.Helper()
-	c := memberlist.DefaultLocalConfig()
-	fastTune(c)
-	c.Name = name
-	c.BindAddr = "127.0.0.1"
-	c.BindPort = 0
-	c.AdvertisePort = 0
-	c.Delegate = rawMeta(meta)
-	c.Logger = log.New(io.Discard, "", 0)
-	list, err := memberlist.Create(c)
-	if err != nil {
-		t.Fatalf("memberlist.Create(%s) = %v", name, err)
-	}
-	t.Cleanup(func() { _ = list.Shutdown() })
-	if _, err := list.Join([]string{seed}); err != nil {
-		t.Fatalf("%s: Join(%s) = %v", name, seed, err)
-	}
-}
-
 // TestATGSP17ForeignNodes checks that nodes of other processes whose data does not decode, or
 // whose name is not a valid member ID, are never peers and never listed.
 func TestATGSP17ForeignNodes(t *testing.T) {
@@ -311,8 +278,8 @@ func TestATGSP17ForeignNodes(t *testing.T) {
 	waitView(t, aw, "m0 and m1 on a", hasIDs("m0", "m1"))
 	waitView(t, bw, "m0 and m1 on b", hasIDs("m0", "m1"))
 
-	rawNode(t, "x", []byte{0, 0}, a.GossipAddr())
-	rawNode(t, "a/b", gossip.EncodeMember(member("a/b")), a.GossipAddr())
+	newRawNode(t, "x", a.GossipAddr(), []byte{0, 0})
+	newRawNode(t, "a/b", a.GossipAddr(), gossip.EncodeMember(member("a/b")))
 	for _, name := range []string{"x", "a/b"} {
 		waitLog(t, "a rejecting "+name, func(l string) bool {
 			return strings.HasPrefix(l, "WARN ignoring alive message for '"+name+"': ")
