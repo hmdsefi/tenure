@@ -59,6 +59,11 @@ func TestATGSP02EncodingGolden(t *testing.T) {
 		t.Errorf("EncodeMember(ID, Slot, empty Meta) = %s, want 01000000", h)
 	}
 
+	// The zero member decodes with no Meta map at all.
+	if z, err := gossip.DecodeMember("m0", mustHex(t, "01000000")); err != nil || z.Meta != nil || z.Slot != -1 {
+		t.Errorf("DecodeMember(01000000) = %+v, %v; want Meta nil and Slot -1", z, err)
+	}
+
 	m, err := gossip.DecodeMember("m1", mustHex(t, goldenHex))
 	if err != nil {
 		t.Fatalf("DecodeMember(golden) = %v", err)
@@ -146,6 +151,7 @@ func TestATGSP03Decoding(t *testing.T) {
 			{"no Meta count", "010000", truncated},
 			{"Meta entry missing", "01000001", truncated},
 			{"Meta count without entries", "010000ffffffff0f", truncated},
+			{"Meta count of 2^64-1", "010000ffffffffffffffffff01", truncated},
 			{"Meta key past the end", "0100000105", pastEnd},
 			{"Meta value missing", "010000010161", truncated},
 			{"Meta value past the end", "01000001016102", pastEnd},
@@ -216,11 +222,38 @@ func sameMember(a, b core.Member) bool {
 }
 
 // mustHex decodes s.
-func mustHex(t *testing.T, s string) []byte {
+func mustHex(t testing.TB, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// FuzzDecodeMember checks that decoding never panics, that every rejection reads "gossip: member
+// data: <reason>", and that a member it accepts encodes to data that decodes to the same member.
+func FuzzDecodeMember(f *testing.F) {
+	f.Add(mustHex(f, goldenHex))
+	f.Add(mustHex(f, "01000000"))
+	f.Add(mustHex(f, "09ff0161020304020000"))
+	f.Add(mustHex(f, "010000020162000161"))
+	f.Add(mustHex(f, "010200ffffffffffffffffff0100"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		m, err := gossip.DecodeMember("m0", data)
+		if err != nil {
+			if !strings.HasPrefix(err.Error(), "gossip: member data: ") {
+				t.Fatalf("DecodeMember(%x) = %v, want a gossip: member data: error", data, err)
+			}
+			return
+		}
+		if m.ID != "m0" || m.Slot != -1 {
+			t.Fatalf("DecodeMember(%x) = ID %q, Slot %d; want m0 and -1", data, m.ID, m.Slot)
+		}
+		enc := gossip.EncodeMember(m)
+		again, err := gossip.DecodeMember("m0", enc)
+		if err != nil || !sameMember(again, m) {
+			t.Fatalf("DecodeMember(%x) = %+v, which encodes to %x and decodes to %+v, %v", data, m, enc, again, err)
+		}
+	})
 }
