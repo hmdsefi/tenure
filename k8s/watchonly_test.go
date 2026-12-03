@@ -63,6 +63,7 @@ var refusedCalls = []refusedCall{
 	{"CloseSession", func(ctx context.Context, a *Adapter) error { return a.CloseSession(ctx, "m9/1") }},
 	{"Join", func(ctx context.Context, a *Adapter) error { return a.Join(ctx, member("m9")) }},
 	{"SetDraining", func(ctx context.Context, a *Adapter) error { return a.SetDraining(ctx, true) }},
+	{"LeaveAt", func(ctx context.Context, a *Adapter) error { return a.LeaveAt(ctx, time.Unix(1, 0)) }},
 	{"Leave", func(ctx context.Context, a *Adapter) error { return a.Leave(ctx) }},
 	{"WatchHolders", func(ctx context.Context, a *Adapter) error {
 		_, err := a.WatchHolders(ctx)

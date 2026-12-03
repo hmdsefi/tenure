@@ -82,9 +82,9 @@
 // A member that joined has its member record, a small JSON document, in the annotation
 // tenure.member of its member Lease. Join writes it, creating the Lease with no holder when there
 // is none, so a member needs no session: while no session holds the Lease, the Adapter moves its
-// renewTime on every RetryPeriod of the Adapter's Timing. SetDraining rewrites the record. A
-// session closed while the member has joined only clears the Lease's holder. Leave deletes the
-// Lease, or removes only the record while a session holds it.
+// renewTime on every RetryPeriod of the Adapter's Timing. SetDraining and LeaveAt rewrite the
+// record. A session closed while the member has joined only clears the Lease's holder. Leave
+// deletes the Lease, or removes only the record while a session holds it.
 //
 // Watch delivers views of the group, also to an Adapter that never joins: the members whose
 // Lease carries a record and has changed within its duration, as the Adapter observes it, with
