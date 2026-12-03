@@ -207,8 +207,12 @@ func TestATGSP07SeedRetry(t *testing.T) {
 	if err == nil || !strings.HasPrefix(err.Error(), prefix) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Join() = %v, want %q... wrapping context.DeadlineExceeded", err, prefix)
 	}
-	if n := attempts(rec, seed); n < 2 {
-		t.Errorf("%d join attempts in 500ms with RetryInterval 50ms, want 2 or more", n)
+	// The last error is memberlist's, on one line.
+	if text := err.Error(); !strings.HasPrefix(text, prefix+"failed to join "+seed+": ") || strings.Contains(text, "\n") {
+		t.Errorf("Join() = %q, want the last error on one line: %q...", text, prefix+"failed to join "+seed+": ")
+	}
+	if n := attempts(rec, seed); n < 2 || n > 11 {
+		t.Errorf("%d join attempts in 500ms with RetryInterval 50ms, want 2 to 11", n)
 	}
 	if addr := a.GossipAddr(); addr != "" {
 		t.Errorf("GossipAddr() = %q after a failed Join, want \"\"", addr)
@@ -338,7 +342,10 @@ func TestATGSP11WatchLifecycle(t *testing.T) {
 	mustJoin(t, a, member("m0"))
 	unread := mustWatch(t, a) // never read until b has joined
 	follow := mustWatch(t, a)
-	b := newMembership(t, testConfig(a.GossipAddr()))
+	brec := newRecorder(slog.LevelDebug)
+	bcfg := testConfig(a.GossipAddr())
+	bcfg.Logger = slog.New(brec)
+	b := newMembership(t, bcfg)
 	mustJoin(t, b, member("m1"))
 	want := waitView(t, follow, "m0 and m1", hasIDs("m0", "m1"))
 
@@ -372,6 +379,24 @@ func TestATGSP11WatchLifecycle(t *testing.T) {
 		t.Errorf("GossipAddr() after Leave = %q, want \"\"", addr)
 	}
 	waitView(t, mustWatch(t, b), "m1 alone on b", hasIDs("m1"))
+	// b learned of the leave from a's broadcast, not by suspecting a of failure.
+	for _, l := range brec.lines() {
+		if strings.Contains(l, "Marking m0 as failed") {
+			t.Errorf("b detected the leave as a failure: %s", l)
+		}
+	}
+
+	// A member alone: Leave delivers one view without it, with the next Version.
+	d := newMembership(t, testConfig())
+	mustJoin(t, d, member("m3"))
+	dw := mustWatch(t, d)
+	joined := latest(t, dw)
+	if err := d.Leave(ctx); err != nil {
+		t.Fatalf("Leave() = %v", err)
+	}
+	if last, n := waitClosed(t, dw); n != 1 || last.Version != joined.Version+1 || len(last.Members) != 0 {
+		t.Errorf("alone, Leave left %d views, last %s; want one empty view with Version %d", n, describe(last), joined.Version+1)
+	}
 
 	// Leave before Join closes the channels without a view.
 	c := newMembership(t, testConfig())
@@ -390,14 +415,27 @@ func TestATGSP11WatchLifecycle(t *testing.T) {
 // TestLeaveStopsJoin checks that Leave stops a Join that is still retrying its seeds.
 func TestLeaveStopsJoin(t *testing.T) {
 	seed := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
-	a := newMembership(t, testConfig(seed))
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(freePort(t)))
+	cfg := testConfig(seed)
+	cfg.BindAddr = addr
+	a := newMembership(t, cfg)
 	ch := mustWatch(t, a)
 	done := make(chan error, 1)
 	go func() { done <- a.Join(context.Background(), member("m0")) }()
 	// Let Join start retrying; Leave stops it whatever it is doing.
 	time.Sleep(100 * time.Millisecond)
+	if got := a.GossipAddr(); got != "" {
+		t.Errorf("GossipAddr() = %q while Join is joining, want \"\"", got)
+	}
 	if err := a.Leave(context.Background()); err != nil {
 		t.Fatalf("Leave() = %v", err)
+	}
+	// Leave returns once the Join has stopped gossip: the port is free.
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Errorf("after Leave, listen tcp %s: %v", addr, err)
+	} else {
+		_ = l.Close()
 	}
 	select {
 	case err := <-done:
