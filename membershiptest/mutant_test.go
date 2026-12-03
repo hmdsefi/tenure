@@ -35,6 +35,8 @@ var mutants = []struct {
 	{"fifo", []string{"Watch/Coalesce"}},
 	{"no-close", []string{"Watch/Cancel"}},
 	{"hide-unjoined", []string{"Watch/WithoutJoin"}},
+	{"filter-schedule", []string{"Schedule/NoFilter"}},
+	{"time-views", []string{"Schedule/NoTimeViews"}},
 }
 
 // baselines are the memberships the suite must pass: "none" has no defect, and
@@ -127,7 +129,9 @@ func newMutantFixture(name string) func(t *testing.T, ids []string) membershipte
 			version: 1,
 			joined:  make(map[string]*mutant),
 			handles: make(map[*mutant]struct{}),
+			armed:   make(map[int64]*time.Timer),
 		}
+		t.Cleanup(g.stopTimers)
 		return membershiptest.Fixture{
 			New:      func() tenure.Membership { return &mutant{g: g} },
 			Listed:   defect != "hide-unjoined",
@@ -146,10 +150,15 @@ type mutantGroup struct {
 	version uint64
 	joined  map[string]*mutant
 	handles map[*mutant]struct{} // handles with open watches
+
+	// armed holds, with the defect "time-views", a timer for each JoinAt and LeaveAt still ahead,
+	// by its Unix time in nanoseconds; stopped ends the arming when the case ends.
+	armed   map[int64]*time.Timer
+	stopped bool
 }
 
-// mutant is one handle on a mutant group. It implements tenure.Membership and
-// tenure.PropagationEstimator.
+// mutant is one handle on a mutant group. It implements tenure.Membership,
+// tenure.PropagationEstimator and tenure.LeaveScheduler.
 type mutant struct {
 	g *mutantGroup
 
@@ -272,6 +281,29 @@ func (m *mutant) SetDraining(ctx context.Context, draining bool) error {
 	return nil
 }
 
+func (m *mutant) LeaveAt(ctx context.Context, t time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g := m.g
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case m.closed:
+		return tenure.ErrClosed
+	case m.self == "":
+		return errors.New("mutant: not joined")
+	}
+	i, _ := g.index(m.self)
+	if j := g.members[i].JoinAt; !t.IsZero() && !j.IsZero() && !t.After(j) {
+		return fmt.Errorf("mutant: LeaveAt is not after JoinAt: %w", core.ErrInvalidMember)
+	}
+	next := slices.Clone(g.members)
+	next[i].LeaveAt = t
+	g.update(next)
+	return nil
+}
+
 func (m *mutant) Leave(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -326,17 +358,59 @@ func (g *mutantGroup) index(id string) (int, bool) {
 }
 
 // viewFor returns the current view as h sees it, with its own copy of the members. With the
-// defect "hide-unjoined", a handle that has not joined sees no members. The caller holds g.mu.
+// defect "hide-unjoined", a handle that has not joined sees no members; with "filter-schedule",
+// the view leaves out the members whose LeaveAt has passed. The caller holds g.mu.
 func (g *mutantGroup) viewFor(h *mutant) core.View {
 	v := core.View{Version: g.version}
 	if h.self != "" || !g.has("hide-unjoined") {
 		v.Members = copyMembers(g.members)
 	}
+	if g.has("filter-schedule") {
+		now := time.Now()
+		v.Members = slices.DeleteFunc(v.Members, func(m core.Member) bool {
+			return !m.LeaveAt.IsZero() && !now.Before(m.LeaveAt)
+		})
+	}
 	return v
 }
 
+// arm starts, with the defect "time-views", a timer for each JoinAt and LeaveAt of the members
+// that is still ahead and has none yet; when it fires, the group sends a new view with the next
+// Version and the same members. The caller holds g.mu.
+func (g *mutantGroup) arm() {
+	if !g.has("time-views") || g.stopped {
+		return
+	}
+	now := time.Now()
+	for _, m := range g.members {
+		for _, at := range []time.Time{m.JoinAt, m.LeaveAt} {
+			if at.IsZero() || !at.After(now) || g.armed[at.UnixNano()] != nil {
+				continue
+			}
+			g.armed[at.UnixNano()] = time.AfterFunc(at.Sub(now), func() {
+				g.mu.Lock()
+				defer g.mu.Unlock()
+				if !g.stopped {
+					g.send()
+				}
+			})
+		}
+	}
+}
+
+// stopTimers stops the timers of the defect "time-views" and arms no more.
+func (g *mutantGroup) stopTimers() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.stopped = true
+	for _, tm := range g.armed {
+		tm.Stop()
+	}
+}
+
 // update makes next the group's member list and, when member data changed (always with the
-// defect "noop-views"), delivers the new view to every open channel. A view not yet received is
+// defect "noop-views"), delivers the new view to every open channel; with "time-views", it arms
+// a timer for each scheduled time still ahead. A view not yet received is
 // replaced, except with the defect "fifo"; with "hide-unjoined", a handle that has not joined
 // gets no new view. The caller holds g.mu.
 func (g *mutantGroup) update(next []core.Member) {
@@ -344,6 +418,13 @@ func (g *mutantGroup) update(next []core.Member) {
 		return
 	}
 	g.members = next
+	g.arm()
+	g.send()
+}
+
+// send moves to the next Version and delivers the current view to every open channel, as update
+// describes. The caller holds g.mu.
+func (g *mutantGroup) send() {
 	g.version++
 	for h := range g.handles {
 		if h.self == "" && g.has("hide-unjoined") {

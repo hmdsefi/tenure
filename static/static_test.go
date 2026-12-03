@@ -886,6 +886,66 @@ func TestATMEM21LeaveAt(t *testing.T) {
 	}
 }
 
+// TestATMEM24ScheduledJoinLeave: AT-MEM-24 (steps written from the text of issue #131). Inside
+// a synctest bubble, a member joins with a JoinAt ahead and a LeaveAt after it, and another sets
+// a LeaveAt ahead with LeaveAt. The views list both members with their times the whole time, and
+// no view comes when a time passes; core.Eligible counts each member only inside its window.
+func TestATMEM24ScheduledJoinLeave(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		joinAt, leaveAt := start.Add(time.Second), start.Add(3*time.Second)
+		m := newGroup(t, member("a"))
+		ch := watch(t, m)
+		next(t, ch)
+
+		b := m.Share()
+		mb := member("b")
+		mb.JoinAt, mb.LeaveAt = joinAt, leaveAt
+		if err := b.Join(t.Context(), mb); err != nil {
+			t.Fatalf("Join(b) = %v, want nil", err)
+		}
+		next(t, ch)
+		c := m.Share()
+		if err := c.Join(t.Context(), member("c")); err != nil {
+			t.Fatalf("Join(c) = %v, want nil", err)
+		}
+		next(t, ch)
+		cLeaves := start.Add(2 * time.Second)
+		if err := c.LeaveAt(t.Context(), cLeaves); err != nil {
+			t.Fatalf("LeaveAt(%v) = %v, want nil", cLeaves, err)
+		}
+		v := next(t, ch)
+		mc := member("c")
+		mc.LeaveAt = cLeaves
+		if want := []core.Member{member("a"), mb, mc}; v.Version != 4 || !reflect.DeepEqual(v.Members, want) {
+			t.Fatalf("view %d: %+v, want version 4 with %+v", v.Version, v.Members, want)
+		}
+
+		for _, step := range []struct {
+			wait time.Duration
+			want []string
+		}{
+			{0, []string{"a", "c"}},                // b not yet in
+			{time.Second, []string{"a", "b", "c"}}, // at b's JoinAt
+			{time.Second, []string{"a", "b"}},      // at c's LeaveAt
+			{time.Second, []string{"a"}},           // at b's LeaveAt
+			{time.Hour, []string{"a"}},             // long after
+		} {
+			time.Sleep(step.wait)
+			synctest.Wait()
+			none(t, ch)
+			if got := ids(core.View{Members: core.Eligible(v, time.Now())}); !reflect.DeepEqual(got, step.want) {
+				t.Errorf("Eligible(view %d, start+%v) = %v, want %v", v.Version, time.Since(start), got, step.want)
+			}
+		}
+
+		// The members are still listed, with their times, in the view a new watch gets.
+		if got := next(t, watch(t, m)); !reflect.DeepEqual(got, v) {
+			t.Errorf("view after the times passed = %+v, want %+v", got, v)
+		}
+	})
+}
+
 // TestATMEM25Synctest runs static inside a synctest bubble: it starts no goroutine that
 // outlives a call and arms no timer, so no time passes, and a canceled watch closes once the
 // bubble is idle.

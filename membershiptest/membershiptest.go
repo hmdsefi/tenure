@@ -45,9 +45,19 @@
 //
 // With Fixture.Listed and Fixture.Observer, Run checks that the first view of instance a, before
 // it joins, lists exactly the IDs. A fixture that is not an Observer skips the case that watches
-// an instance that never joins, and a membership that does not implement
-// tenure.PropagationEstimator skips the case that checks the estimate. Each skip says what is
+// an instance that never joins, a membership that does not implement
+// tenure.PropagationEstimator skips the case that checks the estimate, and one that does not
+// implement tenure.LeaveScheduler skips the case that sets LeaveAt. Each skip says what is
 // missing.
+//
+// The Schedule cases join members with JoinAt and LeaveAt set, some of them already passed and
+// some an hour ahead, and check that every view carries the times as joined, lists those members
+// whatever the time, and that no view comes when a scheduled time passes: a consumer such as
+// core.Eligible compares the times with its own clock. The cases use times in UTC with whole
+// milliseconds, so a membership may store the times at millisecond precision. To check that no
+// view comes, Schedule/NoTimeViews schedules a time half a second after the case starts and,
+// once its joins have reached both instances, waits until Settle plus another half second after
+// that time.
 //
 // RunWatchOnly is the suite for a membership that only watches, such as one that follows a group
 // for a tenure.Router: it checks that membership against writer memberships of the same group,
@@ -112,6 +122,7 @@ type needs uint8
 const (
 	needObserver needs = 1 << iota
 	needEstimator
+	needLeaveScheduler
 )
 
 // testCase is one entry of the case table.
@@ -121,7 +132,8 @@ type testCase struct {
 	run   func(e *env)
 }
 
-// cases is MEM-530's Phase 1 case table, in the order Run starts them.
+// cases is the case table, in the order Run starts them: MEM-530's 19 Phase 1 cases, then
+// MEM-540's 4 Phase 3 cases.
 var cases = []testCase{
 	{"Watch/Initial", 0, watchInitial},
 	{"Watch/Sorted", 0, watchSorted},
@@ -142,6 +154,10 @@ var cases = []testCase{
 	{"Leave/Closed", 0, leaveClosed},
 	{"Leave/BeforeJoin", 0, leaveBeforeJoin},
 	{"Propagation/Estimate", needEstimator, propagationEstimate},
+	{"Schedule/Verbatim", 0, scheduleVerbatim},
+	{"Schedule/NoFilter", 0, scheduleNoFilter},
+	{"Schedule/NoTimeViews", 0, scheduleNoTimeViews},
+	{"LeaveAt/Set", needLeaveScheduler, leaveAtSet},
 }
 
 // groupIDs are the IDs every group is set up with.
@@ -222,11 +238,14 @@ func (e *env) validate() {
 func (e *env) checkNeeds(n needs) {
 	e.t.Helper()
 	_, estimator := e.inst("a").(tenure.PropagationEstimator)
+	_, scheduler := e.inst("a").(tenure.LeaveScheduler)
 	switch {
 	case n&needObserver != 0 && !e.f.Observer:
 		e.t.Skip("membershiptest: fixture is not an Observer")
 	case n&needEstimator != 0 && !estimator:
 		e.t.Skip("membershiptest: membership does not implement tenure.PropagationEstimator")
+	case n&needLeaveScheduler != 0 && !scheduler:
+		e.t.Skip("membershiptest: membership does not implement tenure.LeaveScheduler")
 	}
 }
 
@@ -432,6 +451,12 @@ func (w *watcher) describe(v core.View) string {
 func (w *watcher) quiet() {
 	w.e.t.Helper()
 	time.Sleep(w.e.f.Settle)
+	w.noView()
+}
+
+// noView checks that no new view is waiting on the channel now.
+func (w *watcher) noView() {
+	w.e.t.Helper()
 	select {
 	case v, ok := <-w.ch:
 		if !ok {
