@@ -208,6 +208,36 @@ func TestBoundaryRules(t *testing.T) {
 		})
 	})
 
+	// m1's window gives the readings @1.2 and @1.7, and m2's JoinAt @2.7. A Tick at @1.8 passes the
+	// first two at once: the machine recomputes once, at @1.8, where m1 has left, and wakes for neither,
+	// but for the KeepAlive at @2, and then for @2.7.
+	t.Run("a step past several readings", func(t *testing.T) {
+		v := core.View{Version: 1, Members: []core.Member{
+			{ID: "m1", Slot: -1, JoinAt: w.Add(time.Second), LeaveAt: w.Add(1500 * time.Millisecond)},
+			{ID: "m2", Slot: -1, JoinAt: w.Add(2500 * time.Millisecond)},
+		}}
+		m := core.NewMachine(mc.C(mc.S("s", 1)))
+		m.Step(core.Tick{})
+		for _, st := range []struct {
+			in     core.Input
+			holder string
+			wake   time.Duration
+		}{
+			{core.ViewChanged{Now: mc.Ms(200), View: v, Wall: w}, "", mc.Ms(1200)},
+			{core.Tick{Now: mc.Ms(1800)}, "", mc.Ms(2000)},
+			{core.Tick{Now: mc.Ms(2000)}, "", mc.Ms(2700)},
+			{core.Tick{Now: mc.Ms(2700)}, "m2", mc.Ms(4000)},
+		} {
+			m.Step(st.in)
+			if got := m.Assignment("s"); len(got) != 1 || got[0] != st.holder {
+				t.Errorf("after Step(%#v): Assignment(%q) = %q, want [%q]", st.in, "s", got, st.holder)
+			}
+			if at, armed := m.NextWake(); !armed || at != st.wake {
+				t.Errorf("after Step(%#v): NextWake() = (%v, %v), want (%v, true)", st.in, at, armed, st.wake)
+			}
+		}
+	})
+
 	// A lost session arms no boundary reading: the only timer left is the stuck time of the run the
 	// loss stopped, @11.
 	t.Run("a lost session arms nothing", func(t *testing.T) {
