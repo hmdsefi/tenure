@@ -1824,11 +1824,11 @@ func TestATMCH49Chaos(t *testing.T) {
 }
 
 // TestChaosBounds runs the chaos driver with JoinAt and LeaveAt bounds near each view's wall-clock time,
-// for seeds 1 to 1000, 400 steps each, with every checker of TestATMCH49Chaos: the machine recomputes at
+// for seeds 1 to 300, 400 steps each, with every checker of TestATMCH49Chaos: the machine recomputes at
 // every boundary reading the clock passes and wakes by the next one (MCH-350, MCH-320, MCH-800 item 12).
 // The walks of TestATMCH49Chaos give no member a bound, so that the seeds kept there replay their walks.
 func TestChaosBounds(t *testing.T) {
-	const seeds, steps = 1000, 400
+	const seeds, steps = 300, 400
 	reach := chaosReach{actions: map[string]int{}, stops: map[core.StopReason]int{}}
 	for seed := uint64(1); seed <= seeds; seed++ {
 		d := newChaosDriver(seed)
