@@ -81,6 +81,38 @@ func TestATGSP01ConfigChecks(t *testing.T) {
 		}
 	}
 
+	// Every field invalid: fixing them one at a time, in field order, reports the next one.
+	all := gossip.Config{
+		BindAddr:      "127.0.0.1:x",
+		AdvertiseAddr: "10.0.0.1:0",
+		Seeds:         []string{""},
+		Profile:       9,
+		Cluster:       strings.Repeat("c", 300),
+		SecretKeys:    [][]byte{key(1)},
+		RetryInterval: -1,
+	}
+	order := []struct {
+		want string
+		fix  func(*gossip.Config)
+	}{
+		{`gossip: BindAddr "127.0.0.1:x": port must be 0 to 65535`, func(c *gossip.Config) { c.BindAddr = "" }},
+		{`gossip: AdvertiseAddr "10.0.0.1:0": port must be 1 to 65535`, func(c *gossip.Config) { c.AdvertiseAddr = "" }},
+		{`gossip: Seeds[0] is empty`, func(c *gossip.Config) { c.Seeds = nil }},
+		{`gossip: unknown Profile 9`, func(c *gossip.Config) { c.Profile = gossip.LAN }},
+		{`gossip: Cluster is 300 bytes, limit 255`, func(c *gossip.Config) { c.Cluster = "" }},
+		{`gossip: SecretKeys[0] is 1 bytes, want 16, 24 or 32`, func(c *gossip.Config) { c.SecretKeys = nil }},
+		{`gossip: RetryInterval -1ns is negative`, func(c *gossip.Config) { c.RetryInterval = 0 }},
+	}
+	for _, o := range order {
+		if m, err := gossip.Members(all); err == nil || err.Error() != o.want {
+			t.Errorf("field order: Members() = %v, %v; want error %q", m, err, o.want)
+		}
+		o.fix(&all)
+	}
+	if _, err := gossip.Members(all); err != nil {
+		t.Errorf("field order: Members() with every field fixed = %v", err)
+	}
+
 	valid := []gossip.Config{
 		{},
 		{BindAddr: ":0"},
@@ -174,11 +206,21 @@ func TestEffectiveConfig(t *testing.T) {
 		}
 	}
 
+	// A BindAddr without a host binds every address; its port is also the advertised port.
+	m, err := gossip.Members(gossip.Config{BindAddr: ":9000"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := gossip.EffectiveConfig(m); c.BindAddr != "0.0.0.0" || c.BindPort != 9000 || c.AdvertiseAddr != "" || c.AdvertisePort != 9000 {
+		t.Errorf("BindAddr :9000: bind %s:%d, advertise %q:%d; want 0.0.0.0:9000 and \"\":9000",
+			c.BindAddr, c.BindPort, c.AdvertiseAddr, c.AdvertisePort)
+	}
+
 	k1, k2 := bytes.Repeat([]byte{1}, 16), bytes.Repeat([]byte{2}, 32)
 	keys := [][]byte{k1, k2}
 	var calls int
 	var tuned *memberlist.Config
-	m, err := gossip.Members(gossip.Config{
+	m, err = gossip.Members(gossip.Config{
 		BindAddr:       "127.0.0.1:0",
 		AdvertiseAddr:  "192.0.2.7:7000",
 		Cluster:        "blue",
