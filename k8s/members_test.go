@@ -661,8 +661,12 @@ func TestATK8S36Propagation(t *testing.T) {
 		if got := a.Propagation(); got != want {
 			t.Errorf("Propagation() = %v, want %v", got, want)
 		}
-		if got := client.Actions()[n:]; len(got) != 0 {
-			t.Errorf("Propagation sent %v, want no request", got)
+		// The informer that KeepAlive started may list and watch at any time; any other request
+		// came from Propagation.
+		for _, r := range client.Actions()[n:] {
+			if v := r.GetVerb(); v != "list" && v != "watch" {
+				t.Errorf("Propagation sent %v, want no request", r)
+			}
 		}
 	}
 
