@@ -88,6 +88,8 @@ type run struct {
 	seeds []string
 	// rejoins counts the rejoin loop, which Leave waits for.
 	rejoins sync.WaitGroup
+	// sending is held while memberlist's UpdateNode runs: calls must not overlap (see send).
+	sending sync.Mutex
 
 	// The fields below are guarded by m.mu.
 
@@ -98,6 +100,9 @@ type run struct {
 	addr string
 	// joined is set when Join succeeds; from then on events publish views.
 	joined bool
+	// changes counts the changes of self by SetDraining and LeaveAt; encoded is the count when
+	// NodeMeta last encoded self, and sent the count memberlist last finished broadcasting.
+	changes, encoded, sent uint64
 }
 
 // watch is one channel returned by Watch.
@@ -578,6 +583,7 @@ func (r *run) NotifyLeave(n *memberlist.Node) { r.m.event(r, n, true) }
 func (r *run) NodeMeta(int) []byte {
 	r.m.mu.Lock()
 	defer r.m.mu.Unlock()
+	r.encoded = r.changes
 	return encodeMember(r.self)
 }
 

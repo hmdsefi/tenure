@@ -454,6 +454,16 @@ func TestLeaveStopsJoin(t *testing.T) {
 	if got := a.GossipAddr(); got != "" {
 		t.Errorf("GossipAddr() = %q while Join is joining, want \"\"", got)
 	}
+	// While joining, the member has not joined: no changes, and the estimate for one member.
+	if err := a.SetDraining(context.Background(), true); !errors.Is(err, gossip.ErrNotJoined) {
+		t.Errorf("SetDraining() while Join is joining = %v, want gossip.ErrNotJoined", err)
+	}
+	if err := a.LeaveAt(context.Background(), time.Now().Add(time.Hour)); !errors.Is(err, gossip.ErrNotJoined) {
+		t.Errorf("LeaveAt() while Join is joining = %v, want gossip.ErrNotJoined", err)
+	}
+	if got, want := a.Propagation(), gossip.PropagationOf(a, 1); got != want {
+		t.Errorf("Propagation() while Join is joining = %v, want %v", got, want)
+	}
 	if err := a.Leave(context.Background()); err != nil {
 		t.Fatalf("Leave() = %v", err)
 	}
