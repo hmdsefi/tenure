@@ -554,14 +554,27 @@ func (m *Membership) event(r *run, n *memberlist.Node, gone bool) {
 }
 
 // NotifyAlive rejects a node whose metadata does not decode, or whose ID is not a valid member
-// ID: memberlist then never counts it as a peer (GSP-410). memberlist calls it under its node
-// lock.
+// ID: memberlist then never counts it as a peer (GSP-410). A member of the current views is the
+// exception: memberlist takes its new metadata, and the update event drops it from the views
+// until its data decodes again. Rejecting it would keep it in the views with data it no longer
+// has. memberlist calls NotifyAlive under its node lock.
 func (r *run) NotifyAlive(n *memberlist.Node) error {
 	mem, err := decodeMember(n.Name, n.Meta)
-	if err != nil {
-		return err
+	if err == nil {
+		err = mem.Validate()
 	}
-	return mem.Validate()
+	if err == nil {
+		return nil
+	}
+	m := r.m
+	m.mu.Lock()
+	_, listed := m.nodes[n.Name]
+	listed = listed && m.cur == r
+	m.mu.Unlock()
+	if listed {
+		return nil
+	}
+	return err
 }
 
 // NotifyConflict logs a node that claims the name of a known node from another address; memberlist
