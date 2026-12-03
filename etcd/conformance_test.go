@@ -100,13 +100,16 @@ func leaveAtEnd(t *testing.T, m *Members) {
 }
 
 // TestATETC21MembershipConformance runs the membershiptest conformance suite against Members on a
-// real etcd server (ETC-800), as an Observer. Only Propagation/Estimate skips: Members does not
-// implement tenure.PropagationEstimator. The acceptance test's steps were written from the
-// issue's text: the original text is unavailable.
+// real etcd server (ETC-800), as an Observer. Only Propagation/Estimate and LeaveAt/Set skip:
+// Members implements neither tenure.PropagationEstimator nor tenure.LeaveScheduler. The
+// acceptance test's steps were written from the issue's text: the original text is unavailable.
 func TestATETC21MembershipConformance(t *testing.T) {
 	etcdEndpoints(t)
 	if _, ok := any(NewMembers(nil, "/p")).(tenure.PropagationEstimator); ok {
 		t.Fatal("Members implements tenure.PropagationEstimator")
+	}
+	if _, ok := any(NewMembers(nil, "/p")).(tenure.LeaveScheduler); ok {
+		t.Fatal("Members implements tenure.LeaveScheduler")
 	}
 	membershiptest.Run(t, func(t *testing.T, _ []string) membershiptest.Fixture { return membersFixture(t) })
 }
