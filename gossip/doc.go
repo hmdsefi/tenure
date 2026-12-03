@@ -43,8 +43,9 @@
 // memberlist declares it dead; one that leaves with Leave goes at once. Either comes back, with
 // its latest data, when a process with the same ID joins again, at the same address or, after
 // memberlist's DeadNodeReclaimTime, at another. A node whose data does not decode as a member, or
-// whose name is not a valid member ID, is never a peer. A node that claims the name of a member
-// from another address is ignored and logged at error level.
+// whose name is not a valid member ID, is never a peer; a member whose data stops decoding leaves
+// the views until it decodes again. A node that claims the name of a member from another address
+// is ignored and logged at error level.
 //
 // Clusters that formed separately, for example because every member restarted at once, merge
 // when a member joins through Seeds again: after Join, each member does so every

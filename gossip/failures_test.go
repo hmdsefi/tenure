@@ -74,14 +74,14 @@ func addrOf(port int) string { return net.JoinHostPort("127.0.0.1", strconv.Itoa
 // and that without it they stay apart.
 func TestATGSP09RejoinMerges(t *testing.T) {
 	// split returns a and b, each in a cluster of its own: a lists b's address as a seed but
-	// joins while b is down, and b lists only its own address.
-	split := func(t *testing.T, rejoin time.Duration) (aw, bw <-chan core.View, rec *recorder) {
+	// joins while b is down, and b lists only its own address. rec records a's log.
+	split := func(t *testing.T, rejoin time.Duration) (a *gossip.Membership, aw, bw <-chan core.View, rec *recorder) {
 		t.Helper()
 		addrA, addrB := addrOf(freePort(t)), addrOf(freePort(t))
 		rec = newRecorder(slog.LevelDebug)
 		cfg := testConfig(addrA, addrB)
 		cfg.BindAddr, cfg.RejoinInterval, cfg.Logger = addrA, rejoin, slog.New(rec)
-		a := newMembership(t, cfg)
+		a = newMembership(t, cfg)
 		mustJoin(t, a, member("m0"))
 		cfg = testConfig(addrB)
 		cfg.BindAddr, cfg.RejoinInterval = addrB, rejoin
@@ -94,20 +94,54 @@ func TestATGSP09RejoinMerges(t *testing.T) {
 		if v := latest(t, bw); !hasIDs("m1")(v) {
 			t.Fatalf("b's view after Join = %s, want m1 alone", describe(v))
 		}
-		return aw, bw, rec
+		return a, aw, bw, rec
 	}
 
 	t.Run("merged", func(t *testing.T) {
-		aw, bw, rec := split(t, 200*time.Millisecond)
+		a, aw, bw, rec := split(t, 200*time.Millisecond)
 		waitView(t, aw, "m0 and m1 on a", hasIDs("m0", "m1"))
 		waitView(t, bw, "m0 and m1 on b", hasIDs("m0", "m1"))
 		waitLog(t, "a rejoin at debug", func(l string) bool {
 			return strings.HasPrefix(l, "DEBUG gossip: rejoined ") && strings.Contains(l, " contacted=1")
 		}, rec)
+
+		// Leave stops the loop: no rejoin is logged once Leave has returned.
+		rejoins := func() int {
+			n := 0
+			for _, l := range rec.lines() {
+				if strings.Contains(l, "gossip: rejoin") {
+					n++
+				}
+			}
+			return n
+		}
+		if err := a.Leave(context.Background()); err != nil {
+			t.Fatalf("Leave() = %v", err)
+		}
+		n := rejoins()
+		time.Sleep(time.Second)
+		if got := rejoins(); got != n {
+			t.Errorf("%d rejoins logged after Leave, want none", got-n)
+		}
+	})
+
+	t.Run("Leave stops the wait", func(t *testing.T) {
+		// The loop waits an hour for its first rejoin; Leave does not wait for it.
+		a, _, _, _ := split(t, time.Hour)
+		left := make(chan error, 1)
+		go func() { left <- a.Leave(context.Background()) }()
+		select {
+		case err := <-left:
+			if err != nil {
+				t.Errorf("Leave() = %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Leave() still waiting for the rejoin loop after 5s")
+		}
 	})
 
 	t.Run("disabled", func(t *testing.T) {
-		aw, bw, rec := split(t, -1)
+		_, aw, bw, rec := split(t, -1)
 		time.Sleep(3 * time.Second)
 		for name, ch := range map[string]<-chan core.View{"a": aw, "b": bw} {
 			select {

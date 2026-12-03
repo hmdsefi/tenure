@@ -188,8 +188,8 @@ func (p *slowProxy) waitDone(t *testing.T) {
 
 // TestViewVersions checks when a view gets a new Version: on each change of a member's data
 // (Meta, Draining, Addr), and not when its metadata changes without a change of data (a trailing
-// byte a later version may add). A member whose data does not decode leaves the view until it
-// does again. The other member is a bare memberlist node, so its metadata can change.
+// byte a later version may add). A member whose data does not decode, or is not a valid member,
+// leaves the view until it is again. The other member is a bare memberlist node, so its metadata can change.
 func TestViewVersions(t *testing.T) {
 	a := newMembership(t, testConfig())
 	mustJoin(t, a, member("m0"))
@@ -228,14 +228,22 @@ func TestViewVersions(t *testing.T) {
 		got, _ := find(v, "m1")
 		return got.Addr == "10.0.0.9:7000"
 	})
-	// Data that does not decode is rejected: m1 keeps its last data and no view comes. The next
-	// change must then come with the next Version.
-	raw.set(t, []byte{0})
-	m1.Addr = "10.0.0.10:7000"
-	next("m1 at another Addr after data that does not decode", gossip.EncodeMember(m1), func(v core.View) bool {
-		got, _ := find(v, "m1")
-		return got.Addr == "10.0.0.10:7000"
-	})
+	// Data that does not decode: m1 leaves the views, though memberlist still counts it as alive.
+	// Further data that is no member, here a LeaveAt not after JoinAt, makes no view. m1 comes
+	// back with the data it had before.
+	before := gossip.EncodeMember(m1)
+	next("m1 out with data that does not decode", []byte{0}, hasIDs("m0"))
+	if peers := gossip.Peers(a); !slices.Equal(peers, []string{"m0", "m1"}) {
+		t.Errorf("a's memberlist counts %v as peers, want m0 and m1", peers)
+	}
+	invalid := m1
+	invalid.JoinAt = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	invalid.LeaveAt = invalid.JoinAt
+	raw.set(t, gossip.EncodeMember(invalid))
+	next("m1 back", before, hasIDs("m0", "m1"))
+	// A member whose data decodes but fails validation leaves the views as well.
+	next("m1 out with invalid data", gossip.EncodeMember(invalid), hasIDs("m0"))
+	next("m1 back again", before, hasIDs("m0", "m1"))
 }
 
 // rawNode is a bare memberlist node whose metadata a test sets.

@@ -74,3 +74,17 @@ func Peers(m *Membership) []string {
 	slices.Sort(names)
 	return names
 }
+
+// SelfData returns the data m's memberlist holds and gossips for m's own node, and the encoding
+// of m's own record, or nil and nil when m has not joined.
+func SelfData(m *Membership) (gossiped, record []byte) {
+	m.mu.Lock()
+	r := m.cur
+	if r == nil || !r.joined {
+		m.mu.Unlock()
+		return nil, nil
+	}
+	list, record := r.list, encodeMember(r.self)
+	m.mu.Unlock()
+	return list.LocalNode().Meta, record
+}
