@@ -23,11 +23,11 @@ var ErrWatchOnly = tenure.ErrWatchOnly
 
 // WithWatchOnly makes the Adapter watch-only, for processes that only follow the group, such as
 // routers: its watch receives the group's member and slot Leases but no shard Lease, it never
-// deletes member Leases (WithMemberGC does not apply), and Join, SetDraining, Leave, KeepAlive,
-// CloseSession, Acquire, Release, Confirm, ClaimSlot, ReleaseSlot, SetSlots and WatchHolders
-// return an error wrapping ErrWatchOnly without a request, once the context's error and the
-// configuration error have been checked. Watch, Slots and Holdings work as for any Adapter. A
-// watch-only Adapter needs only get, list and watch on Leases, as the module's
+// deletes member Leases (WithMemberGC does not apply), and Join, SetDraining, LeaveAt, Leave,
+// KeepAlive, CloseSession, Acquire, Release, Confirm, ClaimSlot, ReleaseSlot, SetSlots and
+// WatchHolders return an error wrapping ErrWatchOnly without a request, once the context's error
+// and the configuration error have been checked. Watch, Slots, Holdings and Propagation work as
+// for any Adapter. A watch-only Adapter needs only get, list and watch on Leases, as the module's
 // rbac-readonly.yaml grants them.
 func WithWatchOnly() Option {
 	return Option{apply: func(a *Adapter) error {

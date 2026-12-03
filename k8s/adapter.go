@@ -28,8 +28,10 @@ const (
 const maxGroupLen = 40
 
 var (
-	_ tenure.NameChecker   = (*Adapter)(nil)
-	_ tenure.TimingChecker = (*Adapter)(nil)
+	_ tenure.NameChecker          = (*Adapter)(nil)
+	_ tenure.TimingChecker        = (*Adapter)(nil)
+	_ tenure.LeaveScheduler       = (*Adapter)(nil)
+	_ tenure.PropagationEstimator = (*Adapter)(nil)
 )
 
 // Adapter keeps one group in the Leases of one namespace. Create one with New; the zero value
@@ -147,7 +149,7 @@ func WithLogger(l *slog.Logger) Option {
 
 // WithWatchLatency sets how long a change the API server has accepted may take to reach the
 // Adapter's watch, the allowance the Adapter adds to its estimates of how long a change takes
-// to reach every member. d must not be negative; the default is one second.
+// to reach every member (see Propagation). d must not be negative; the default is one second.
 func WithWatchLatency(d time.Duration) Option {
 	return Option{apply: func(a *Adapter) error {
 		if d < 0 {

@@ -477,6 +477,166 @@ func TestK8S640SetDraining(t *testing.T) {
 	}
 }
 
+// TestK8S900LeaveAt checks LeaveAt on a fake client: its errors without a request, no request
+// when the value is unchanged, and an update of only the member record otherwise, also
+// re-creating a deleted Lease.
+func TestK8S900LeaveAt(t *testing.T) {
+	ctx := t.Context()
+	name := memberName("g", "pod-0")
+	client := newFake()
+	a := fakeAdapter(t, client)
+	at := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := a.LeaveAt(done, at); !errors.Is(err, context.Canceled) {
+		t.Errorf("LeaveAt with a done ctx = %v, want context.Canceled", err)
+	}
+	if err := a.LeaveAt(ctx, at); err == nil || err.Error() != "k8s: not joined" {
+		t.Errorf("LeaveAt before Join = %v, want k8s: not joined", err)
+	}
+	if got := client.Actions(); len(got) != 0 {
+		t.Fatalf("requests %v, want none", got)
+	}
+
+	m := member("pod-0")
+	m.JoinAt = at.Add(-time.Hour)
+	mustJoin(t, a, m)
+	// The heartbeat writes nothing while a session holds the Lease, so only LeaveAt writes.
+	mustKeepAlive(t, a, "pod-0/1")
+	closeAtEnd(t, a, "pod-0/1")
+	client.ClearActions()
+	if err := a.LeaveAt(ctx, time.Time{}); err != nil {
+		t.Fatalf("LeaveAt(zero) when not set: %v", err)
+	}
+	if got := writes(client); len(got) != 0 {
+		t.Fatalf("writes %v, want none for an unchanged value", got)
+	}
+
+	// Times not after JoinAt, and a year a member record cannot hold, are refused with no request.
+	refused := []struct {
+		t    time.Time
+		want string
+	}{
+		{m.JoinAt, `k8s: LeaveAt: core: invalid member "pod-0": LeaveAt is not after JoinAt`},
+		{m.JoinAt.Add(-time.Nanosecond), `k8s: LeaveAt: core: invalid member "pod-0": LeaveAt is not after JoinAt`},
+		{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), `k8s: LeaveAt: core: invalid member "pod-0": LeaveAt year 10000 is outside [0, 9999]`},
+	}
+	for _, r := range refused {
+		err := a.LeaveAt(ctx, r.t)
+		if err == nil || err.Error() != r.want || !errors.Is(err, core.ErrInvalidMember) {
+			t.Errorf("LeaveAt(%v) = %v, want %s matching core.ErrInvalidMember", r.t, err, r.want)
+		}
+	}
+	if got := client.Actions(); len(got) != 0 {
+		t.Fatalf("requests %v after refused times, want none", got)
+	}
+
+	// The same instant in another location is the value set already.
+	for _, set := range []struct{ t, again time.Time }{
+		{at, at.In(time.FixedZone("UTC+2", 2*60*60))},
+		{time.Time{}, time.Time{}},
+	} {
+		before := fakeGet(t, client, name)
+		client.ClearActions()
+		if err := a.LeaveAt(ctx, set.t); err != nil {
+			t.Fatalf("LeaveAt(%v): %v", set.t, err)
+		}
+		got := writes(client)
+		if len(got) != 1 || got[0].GetVerb() != "update" {
+			t.Fatalf("LeaveAt(%v): writes %v, want one update", set.t, got)
+		}
+		sent := sentLease(got[0])
+		want := m
+		want.LeaveAt = set.t
+		if sent.ResourceVersion != before.ResourceVersion || !sameButRecord(before, sent) ||
+			sent.Annotations[annotationMember] != encodeMember(want) {
+			t.Errorf("LeaveAt(%v) sent %+v, want %s at resourceVersion %s with only its record changed",
+				set.t, sent, encodeMember(want), before.ResourceVersion)
+		}
+		client.ClearActions()
+		if err := a.LeaveAt(ctx, set.again); err != nil || len(writes(client)) != 0 {
+			t.Errorf("LeaveAt(%v) again = %v with writes %v, want nil and none", set.again, err, writes(client))
+		}
+	}
+
+	// A deleted Lease is created again, with the record and no holder.
+	if err := client.CoordinationV1().Leases("default").Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	waitForgotten(t, a, name)
+	if err := a.LeaveAt(ctx, at); err != nil {
+		t.Fatalf("LeaveAt on a deleted Lease: %v", err)
+	}
+	m.LeaveAt = at
+	l := fakeGet(t, client, name)
+	if l == nil || l.Annotations[annotationMember] != encodeMember(m) || holderOf(l) != "" {
+		t.Errorf("Lease after LeaveAt on a deleted one: %+v, want the record %s and no holder", l, encodeMember(m))
+	}
+
+	if err := a.Leave(ctx); err != nil {
+		t.Fatalf("Leave: %v", err)
+	}
+	client.ClearActions()
+	if err := a.LeaveAt(ctx, time.Time{}); !errors.Is(err, tenure.ErrClosed) {
+		t.Errorf("LeaveAt after Leave = %v, want tenure.ErrClosed", err)
+	}
+	if got := client.Actions(); len(got) != 0 {
+		t.Errorf("requests %v, want none", got)
+	}
+}
+
+// TestATK8S36Propagation checks Propagation on a fake client: the RetryPeriod of the Adapter's
+// Timing plus the watch latency, the RetryPeriod of an active session's Timing instead while
+// one is open, and core.DefaultTiming's with a configuration error; it never sends a request.
+// The acceptance test's steps were written from the issue's text: the original text is
+// unavailable.
+func TestATK8S36Propagation(t *testing.T) {
+	check := func(t *testing.T, client *fake.Clientset, a *Adapter, want time.Duration) {
+		t.Helper()
+		n := len(client.Actions())
+		if got := a.Propagation(); got != want {
+			t.Errorf("Propagation() = %v, want %v", got, want)
+		}
+		if got := client.Actions()[n:]; len(got) != 0 {
+			t.Errorf("Propagation sent %v, want no request", got)
+		}
+	}
+
+	t.Run("default", func(t *testing.T) {
+		client := newFake()
+		check(t, client, New(client, "default", "g"), core.DefaultTiming.RetryPeriod+time.Second)
+	})
+
+	t.Run("options and sessions", func(t *testing.T) {
+		client := newFake()
+		a := fakeAdapter(t, client, WithWatchLatency(250*time.Millisecond))
+		check(t, client, a, 750*time.Millisecond)
+		if err := a.KeepAlive(t.Context(), "pod-0/1", core.DefaultTiming); err != nil {
+			t.Fatalf("KeepAlive: %v", err)
+		}
+		check(t, client, a, core.DefaultTiming.RetryPeriod+250*time.Millisecond)
+		// With several sessions, the largest RetryPeriod; with none, the Adapter's again.
+		mustKeepAlive(t, a, "pod-1/1")
+		check(t, client, a, core.DefaultTiming.RetryPeriod+250*time.Millisecond)
+		for _, h := range []string{"pod-0/1", "pod-1/1"} {
+			if err := a.CloseSession(t.Context(), h); err != nil {
+				t.Fatalf("CloseSession %s: %v", h, err)
+			}
+		}
+		check(t, client, a, 750*time.Millisecond)
+	})
+
+	t.Run("configuration error", func(t *testing.T) {
+		if got, want := New(nil, "default", "g").Propagation(), core.DefaultTiming.RetryPeriod+time.Second; got != want {
+			t.Errorf("Propagation() with a nil client = %v, want %v", got, want)
+		}
+		client := newFake()
+		a := New(client, "default", "g", WithTiming(T), WithWatchLatency(250*time.Millisecond), WithRecordConcurrency(0))
+		check(t, client, a, core.DefaultTiming.RetryPeriod+250*time.Millisecond)
+	})
+}
+
 // logRecorder is a slog.Handler that keeps the records it handles.
 type logRecorder struct {
 	mu      sync.Mutex

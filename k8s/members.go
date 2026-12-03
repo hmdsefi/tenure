@@ -24,12 +24,12 @@ import (
 // Lease <group>-member-<id>. While it has joined, the Adapter holds the informer and runs the
 // heartbeat: every RetryPeriod of the Adapter's Timing it moves the Lease's renewTime on when the
 // Lease names no holder; a session that holds the Lease keeps it alive with its renewals
-// instead. Join, SetDraining and Leave run one at a time (lockMembership), and every write of
-// the member Lease, theirs, the heartbeat's and the sessions', holds the Lease's lock.
+// instead. Join, SetDraining, LeaveAt and Leave run one at a time (lockMembership), and every
+// write of the member Lease, theirs, the heartbeat's and the sessions', holds the Lease's lock.
 
 // memberState is the membership state of an Adapter. The Adapter's mu guards its fields.
 type memberState struct {
-	// ops is the lock of Join, SetDraining and Leave, made on first use.
+	// ops is the lock of Join, SetDraining, LeaveAt and Leave, made on first use.
 	ops chan struct{}
 	// joined is set from a successful Join until Leave.
 	joined bool
@@ -49,7 +49,8 @@ type memberState struct {
 	done chan struct{}
 }
 
-// lockMembership takes the lock of Join, SetDraining and Leave, waiting for it until ctx ends.
+// lockMembership takes the lock of Join, SetDraining, LeaveAt and Leave, waiting for it until
+// ctx ends.
 func (a *Adapter) lockMembership(ctx context.Context) (unlock func(), err error) {
 	a.mu.Lock()
 	if a.member.ops == nil {
@@ -165,13 +166,69 @@ func (a *Adapter) Join(ctx context.Context, self core.Member) error {
 // value it has already makes no request. It returns, without a request, tenure.ErrClosed after
 // Leave and an error before Join.
 func (a *Adapter) SetDraining(ctx context.Context, draining bool) error {
+	return a.updateSelf(ctx, "SetDraining", "drain", func(self core.Member) (core.Member, bool, error) {
+		changed := self.Draining != draining
+		self.Draining = draining
+		return self, changed, nil
+	})
+}
+
+// LeaveAt sets LeaveAt of the member that joined to t, or clears it when t is the zero time,
+// rewriting its member record; setting the value it has already makes no request. It returns,
+// without a request, tenure.ErrClosed after Leave, an error before Join, and an error wrapping
+// core.ErrInvalidMember when t is not the zero time and either not after the member's JoinAt or
+// in a year outside 0 to 9999.
+func (a *Adapter) LeaveAt(ctx context.Context, t time.Time) error {
+	return a.updateSelf(ctx, "LeaveAt", "leave-at", func(self core.Member) (core.Member, bool, error) {
+		changed := !t.Equal(self.LeaveAt)
+		self.LeaveAt = t
+		// K8S-900: Member.Validate's check of LeaveAt against JoinAt, then Join's year rule.
+		if err := checkMember(a.group, self); err != nil {
+			return core.Member{}, false, fmt.Errorf("k8s: LeaveAt: %w", err)
+		}
+		return self, changed, nil
+	})
+}
+
+// Propagation returns how long a change of one member may take to appear in the views of every
+// member: the RetryPeriod of the Adapter's current Timing plus the watch latency (see
+// WithWatchLatency). The current Timing is the one of the Adapter's active sessions, as their
+// latest KeepAlive passed it, the largest RetryPeriod when there are several; with no active
+// session, the Adapter's own (see WithTiming). It makes no request; an Adapter with a
+// configuration error answers for core.DefaultTiming.
+func (a *Adapter) Propagation() time.Duration {
+	// K8S-910.
+	if a.err != nil {
+		return core.DefaultTiming.RetryPeriod + a.watchLatency
+	}
+	now := a.now()
+	var retry time.Duration
+	a.mu.Lock()
+	for _, s := range a.sessions {
+		if !s.ended && !s.expired(now) {
+			retry = max(retry, s.timing.RetryPeriod)
+		}
+	}
+	a.mu.Unlock()
+	if retry == 0 {
+		retry = a.timing.RetryPeriod
+	}
+	return retry + a.watchLatency
+}
+
+// updateSelf rewrites the member record of the member that joined, for method, with the write
+// op, to what edit makes of the member (K8S-640, K8S-900); edit also reports whether the member
+// changed. Nothing is written when edit returns an error or no change. Before edit, updateSelf
+// returns, without a request, ctx's error, the configuration error, the watch-only refusal,
+// tenure.ErrClosed after Leave and an error before Join.
+func (a *Adapter) updateSelf(ctx context.Context, method, op string, edit func(self core.Member) (core.Member, bool, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if a.err != nil {
 		return a.err
 	}
-	if err := a.refuse("SetDraining"); err != nil {
+	if err := a.refuse(method); err != nil {
 		return err
 	}
 	unlockOps, err := a.lockMembership(ctx)
@@ -187,11 +244,11 @@ func (a *Adapter) SetDraining(ctx context.Context, draining bool) error {
 		return tenure.ErrClosed
 	case !m.joined:
 		return errors.New("k8s: not joined")
-	case m.self.Draining == draining:
-		return nil
 	}
-	self := m.self
-	self.Draining = draining
+	self, changed, err := edit(m.self)
+	if err != nil || !changed {
+		return err
+	}
 	// The new state is recorded before the Lease's lock is given back: a heartbeat that comes
 	// next starts from this write, and re-creates the Lease with this record.
 	unlock, err := a.lockLease(ctx, m.name)
@@ -199,7 +256,7 @@ func (a *Adapter) SetDraining(ctx context.Context, draining bool) error {
 		return err
 	}
 	defer unlock()
-	written, err := a.writeLease(ctx, "drain", m.name, a.knownMember(m.name), func(cur *coordinationv1.Lease) (change, error) {
+	written, err := a.writeLease(ctx, op, m.name, a.knownMember(m.name), func(cur *coordinationv1.Lease) (change, error) {
 		return a.decideRecord(cur, encodeMember(self))
 	})
 	if err != nil {
@@ -215,11 +272,11 @@ func (a *Adapter) SetDraining(ctx context.Context, draining bool) error {
 // Leave removes the member that joined from the group: it stops keeping the member Lease alive,
 // and deletes the Lease, with its UID and resourceVersion as preconditions, or, while a session
 // holds it, removes only the member record. Every channel Watch returned then receives a view
-// without the member and is closed, and Join, SetDraining and Watch return tenure.ErrClosed.
-// Leave ends the membership also when its write fails, and returns that write's error; the
-// member Lease then expires. Leave before Join or again returns nil, with no request; it closes
-// the channels all the same. A watch-only Adapter (WithWatchOnly) refuses Leave with an error
-// wrapping ErrWatchOnly and closes nothing.
+// without the member and is closed, and Join, SetDraining, LeaveAt and Watch return
+// tenure.ErrClosed. Leave ends the membership also when its write fails, and returns that write's
+// error; the member Lease then expires. Leave before Join or again returns nil, with no request;
+// it closes the channels all the same. A watch-only Adapter (WithWatchOnly) refuses Leave with an
+// error wrapping ErrWatchOnly and closes nothing.
 func (a *Adapter) Leave(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
