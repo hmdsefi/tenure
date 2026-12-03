@@ -183,6 +183,9 @@ func TestATMEM01Canceled(t *testing.T) {
 		if got := m.Join(ctx, member("c")); got != ctx.Err() {
 			t.Errorf("Join(done, c) after Leave = %v, want %v", got, ctx.Err())
 		}
+		if got := m.LeaveAt(ctx, time.Unix(1, 0)); got != ctx.Err() {
+			t.Errorf("LeaveAt(done, t) after Leave = %v, want %v", got, ctx.Err())
+		}
 	}
 }
 
@@ -821,6 +824,10 @@ func TestATMEM21LeaveAt(t *testing.T) {
 		none(t, ch)
 		none(t, theirs)
 	}
+	// The group keeps the value it had, location included.
+	if got := find(t, next(t, watch(t, other)), "b").LeaveAt; !reflect.DeepEqual(got, at) {
+		t.Errorf("b.LeaveAt after the repeats = %v, want %v", got, at)
+	}
 
 	// A time not after JoinAt is refused with the exact text, matching core.ErrInvalidMember.
 	for _, bad := range []time.Time{joinAt, joinAt.Add(-time.Nanosecond)} {
@@ -865,6 +872,15 @@ func TestATMEM21LeaveAt(t *testing.T) {
 	}
 	if v := next(t, ch); !find(t, v, "c").LeaveAt.Equal(time.Unix(1, 0)) {
 		t.Errorf("view %d: c.LeaveAt = %v, want %v", v.Version, find(t, v, "c").LeaveAt, time.Unix(1, 0))
+	}
+	next(t, theirs)
+	// Even a time before the zero time: a zero JoinAt is no bound.
+	early := time.Time{}.Add(-time.Nanosecond)
+	if err := other.LeaveAt(t.Context(), early); err != nil {
+		t.Fatalf("LeaveAt(%v) without JoinAt = %v, want nil", early, err)
+	}
+	if v := next(t, ch); !find(t, v, "c").LeaveAt.Equal(early) {
+		t.Errorf("view %d: c.LeaveAt = %v, want %v", v.Version, find(t, v, "c").LeaveAt, early)
 	}
 	next(t, theirs)
 
