@@ -25,7 +25,8 @@ import (
 // so it never sees a view before the members the store pushed it to, and lags them by up to
 // the delay. It applies each view, with each member's Slot as the runtime merges it (RUN-220),
 // to a core.Assigner at the global time, which is its monotonic reading, and ticks the
-// Assigner when a slot's vacancy expires. Each applied view, and each tick that changes an
+// Assigner at its NextWake: when a slot's vacancy expires or a member's JoinAt or LeaveAt comes
+// (no simtest member has either). Each applied view, and each tick that changes an
 // assignment, is a new snapshot, whose version counts them (D10). Under the Observer rule the
 // store's view keeps a member that stopped renewing, which the members' own views drop: such a
 // router lags for as long as the member is gone, and corrections cover it. A RouterCut drops
