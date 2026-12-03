@@ -299,7 +299,7 @@ func TestATRTR02AssignerDigest(t *testing.T) {
 	if want := assignerSequences * assignerSeqSteps; len(lines) != want {
 		t.Fatalf("assigner has %d lines, want %d", len(lines), want)
 	}
-	const first = "0 1 view 0 wall 0 version 1 slots 0 - members m0:-1:l19999999,m1:-1,m2:-1 | true wake - keys m0,m1,m2 " +
+	const first = "0 1 view 0 wall 0 version 1 slots 0 - members m0:-1:l19999999,m1:-1,m2:-1 | true wake 19999999 keys m0,m1,m2 " +
 		"orders m1,m1,m2,m2,m1,m0,m0,m2 markets m2,m2,m1,m0,m1,m0,m0,m0,m2,m1,m0,m2,m0,m2,m1,m1 one m2"
 	if lines[0] != first {
 		t.Errorf("first assigner line = %q, want %q", lines[0], first)
