@@ -10,6 +10,24 @@
 // cluster label and the encryption keys, and then Config.Tune, which may change anything.
 // Members opens no socket.
 //
+// # Joining and views
+//
+// Join starts memberlist with the member's ID as its node name, listening on BindAddr, and joins
+// the cluster through Seeds, trying again every RetryInterval until a seed answers or the
+// context ends. A member whose Seeds list no address but its own founds a new cluster, so every
+// member of a cluster can be given the same Seeds. Join returns once the member is in its own
+// view.
+//
+// A view lists the members that memberlist knows to be alive or suspects of failure, sorted by
+// ID, with no slots. A member that fails leaves the views once memberlist declares it dead. A
+// Membership that has not joined sees no one: its view is the empty view with Version 1. Like
+// every tenure membership, a view comes only when member data changes, each channel holds the
+// newest view, and memberlist is never kept waiting by a slow receiver.
+//
+// Leave tells the other members that this one leaves, stops gossip, delivers the view without
+// the member and closes the channels. A Membership cannot join again after Leave; create a new
+// one.
+//
 // # Member data
 //
 // Each member's data travels in memberlist's node metadata, in a compact binary encoding: a
