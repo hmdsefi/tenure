@@ -31,6 +31,8 @@ import (
 //     Done while any run is going (AT-MCH-45, MCH-580, MCH-720).
 //   - checkSession: the clock, the session's states, draining, closing and loss (sections 3, 7 and 11).
 //   - checkSlots: the slot and vacancy rules (sections 12 and 13), against a model of the slots.
+//   - checkBounds: the wake for the boundary readings of members' JoinAt and LeaveAt (MCH-350, MCH-800
+//     item 12).
 //   - checkReplay: two replays stepped in lockstep, one with the spaces reversed, give equal results
 //     (AT-MCH-47, MCH-160).
 //
@@ -111,6 +113,9 @@ func (w *propWalk) step(in core.Input) (propStep, error) {
 		return s, err
 	}
 	if err := checkSlots(w.slots, s); err != nil {
+		return s, err
+	}
+	if err := checkBounds(w.slots, s); err != nil {
 		return s, err
 	}
 	return s, checkReplay(w.replay, s)
@@ -1280,7 +1285,8 @@ func (v *vacancyModel) timers(live bool) []time.Duration {
 
 // assignment returns the assignment of the named space of shards shards that view gives with the model's
 // marks at the wall time at, or none before a view is applied. The machine places at the time of its last
-// recompute, so the walks' views give no member a JoinAt or LeaveAt, and then the time does not matter.
+// recompute, and it recomputes at every boundary reading the clock passes, where a member's JoinAt or
+// LeaveAt can change what the view gives, so that is what the view gives at the clock's wall-clock time.
 func (v *vacancyModel) assignment(space string, shards int, view core.View, applied bool, at time.Time) []string {
 	assignment := make([]string, shards)
 	if !applied {
@@ -1319,6 +1325,47 @@ func chaosConfig() core.MachineConfig {
 	}
 }
 
+// checkBounds checks the boundary readings (MCH-350, MCH-800 item 12): while the session is neither lost
+// nor closed, the machine wakes by the earliest boundary reading of the applied view after the clock.
+// checkSlots checks that the assignment is the one the view gives at the clock's wall-clock time, which
+// takes a recompute at every boundary reading the clock has passed.
+func checkBounds(sm *slotModel, s propStep) error {
+	const rule = "boundary rules (MCH-350, MCH-800 item 12)"
+	if !sm.viewApplied || s.st.Session == core.SessionStateLost || s.st.Session == core.SessionStateClosed {
+		return nil
+	}
+	if due, ok := nextBound(sm.applied, sm.appliedWall, sm.appliedAt, s.st.Now); ok && (!s.armed || s.wake > due) {
+		return fmt.Errorf("%s: NextWake = (%v, %v), want a wake by the boundary reading %v", rule, s.wake, s.armed, due)
+	}
+	return nil
+}
+
+// nextBound returns the earliest boundary reading of view v after now, and whether there is one: at +
+// b.Sub(wall) for a member's JoinAt or LeaveAt b with 0 < b.Sub(wall) < 2^62 ns, in a view without slots,
+// that the clock can reach. v was applied at the reading at with the wall-clock time wall.
+func nextBound(v core.View, wall time.Time, at, now time.Duration) (time.Duration, bool) {
+	if v.Slots != 0 {
+		return 0, false
+	}
+	var next time.Duration
+	found := false
+	for _, m := range v.Members {
+		for _, b := range []time.Time{m.JoinAt, m.LeaveAt} {
+			if b.IsZero() {
+				continue
+			}
+			d := b.Sub(wall)
+			if d <= 0 || d >= 1<<62 || d > maxReading-at {
+				continue
+			}
+			if r := at + d; r > now && (!found || r < next) {
+				next, found = r, true
+			}
+		}
+	}
+	return next, found
+}
+
 // The small sets the chaos driver draws fields from, so that stale, duplicate and impossible inputs
 // collide often: shards out of range on both spaces, slots out of range of every view, waits a driver
 // should never ask for, and causes without a name.
@@ -1340,6 +1387,11 @@ var (
 		{{ID: "m1", Slot: -1}, {ID: "m2", Slot: -1, Draining: true}},
 		nil,
 	}
+
+	// chaosBoundOffsets are the offsets from a view's wall-clock time of the JoinAt and LeaveAt bounds of
+	// a walk with bounds, and chaosBoundLengths the lengths of a window with both.
+	chaosBoundOffsets = []time.Duration{-time.Second, -1, 0, 1, 300 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second, 11 * time.Second}
+	chaosBoundLengths = []time.Duration{1, 300 * time.Millisecond, time.Second, 5 * time.Second}
 )
 
 // chaosDriver draws the inputs of a driver that breaks its contract (MCH §10.7): inputs of every type, at
@@ -1351,6 +1403,9 @@ type chaosDriver struct {
 
 	// slotMode says which views the walk sends: 0 none with slots, 1 nearly all with slots, 2 either.
 	slotMode int
+
+	// bounds says the walk's views give members JoinAt and LeaveAt bounds near their wall-clock time.
+	bounds bool
 
 	now     time.Duration
 	version uint64
@@ -1406,6 +1461,23 @@ func (d *chaosDriver) reading() time.Duration {
 		d.now = pick(d, []time.Duration{maxReading - time.Second, maxReading, math.MaxInt64})
 	}
 	return d.now
+}
+
+// bound gives the members of v JoinAt and LeaveAt bounds near wall, v's wall-clock time: none, one of
+// them, or both.
+func (d *chaosDriver) bound(v *core.View, wall time.Time) {
+	for i := range v.Members {
+		m := &v.Members[i]
+		switch d.rng.IntN(4) {
+		case 1:
+			m.JoinAt = wall.Add(pick(d, chaosBoundOffsets))
+		case 2:
+			m.LeaveAt = wall.Add(pick(d, chaosBoundOffsets))
+		case 3:
+			m.JoinAt = wall.Add(pick(d, chaosBoundOffsets))
+			m.LeaveAt = m.JoinAt.Add(pick(d, chaosBoundLengths))
+		}
+	}
 }
 
 // target returns a space and shard: mostly one of the machine's, sometimes one it does not have.
@@ -1550,7 +1622,11 @@ func (d *chaosDriver) next(m *core.Machine, st core.Status) core.Input {
 		}
 		return core.SessionFailed{Now: now, Cause: pick(d, chaosCauses)}
 	case w < 360:
-		return core.ViewChanged{Now: now, View: d.view(), Wall: mc.Wall(now)}
+		v := d.view()
+		if d.bounds {
+			d.bound(&v, mc.Wall(now))
+		}
+		return core.ViewChanged{Now: now, View: v, Wall: mc.Wall(now)}
 	case w < 440:
 		k := d.target()
 		return core.Acquired{Now: now, Space: k.space, Shard: k.shard, Term: d.termFor(st, k)}
@@ -1607,19 +1683,35 @@ type chaosReach struct {
 	stops                          map[core.StopReason]int
 	losses, closed, ceiling, stuck int
 	slots                          slotCounts
+
+	// boundsPassed counts steps whose reading passed a boundary reading, and boundTicks Ticks at exactly
+	// one.
+	boundsPassed, boundTicks int
 }
 
 // runChaosSeed runs the chaos walk of one seed for steps steps and returns the first rule it broke, with
 // the step and the input, or nil. It adds what the walk reached to reach.
 func runChaosSeed(seed uint64, steps int, reach *chaosReach) error {
+	return runChaosWalk(newChaosDriver(seed), seed, steps, reach)
+}
+
+// runChaosWalk runs the walk of d, the chaos driver of seed, as runChaosSeed does.
+func runChaosWalk(d *chaosDriver, seed uint64, steps int, reach *chaosReach) error {
 	w := newPropWalk(chaosConfig())
-	d := newChaosDriver(seed)
 	st := w.m.Status()
 	for n := 1; n <= steps; n++ {
 		in := d.next(w.m, st)
+		due, bounded := nextBound(w.slots.applied, w.slots.appliedWall, w.slots.appliedAt, st.Now)
+		bounded = bounded && w.slots.viewApplied && st.Session != core.SessionStateClosed
 		s, err := w.step(in)
 		if err != nil {
 			return fmt.Errorf("seed %d step %d: Step(%#v): %w", seed, n, in, err)
+		}
+		if bounded && due <= s.st.Now {
+			reach.boundsPassed++
+			if tick, ok := in.(core.Tick); ok && tick.Now == due {
+				reach.boundTicks++
+			}
 		}
 		d.observe(s.got, s.st.Now)
 		st = s.st
@@ -1729,6 +1821,38 @@ func TestATMCH49Chaos(t *testing.T) {
 			t.Errorf("no chaos walk reached a %s", c.name)
 		}
 	}
+}
+
+// TestChaosBounds runs the chaos driver with JoinAt and LeaveAt bounds near each view's wall-clock time,
+// for seeds 1 to 1000, 400 steps each, with every checker of TestATMCH49Chaos: the machine recomputes at
+// every boundary reading the clock passes and wakes by the next one (MCH-350, MCH-320, MCH-800 item 12).
+// The walks of TestATMCH49Chaos give no member a bound, so that the seeds kept there replay their walks.
+func TestChaosBounds(t *testing.T) {
+	const seeds, steps = 1000, 400
+	reach := chaosReach{actions: map[string]int{}, stops: map[core.StopReason]int{}}
+	for seed := uint64(1); seed <= seeds; seed++ {
+		d := newChaosDriver(seed)
+		d.bounds = true
+		if err := runChaosWalk(d, seed, steps, &reach); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name  string
+		count int
+	}{
+		{"reading past a boundary reading", reach.boundsPassed},
+		{"Tick at a boundary reading", reach.boundTicks},
+		{"StopRun moved", reach.stops[core.StopMoved]},
+		{"Acquire", reach.actions["core.Acquire"]},
+		{"lost session", reach.losses},
+		{"closed session", reach.closed},
+	} {
+		if c.count == 0 {
+			t.Errorf("no chaos walk with bounds reached a %s", c.name)
+		}
+	}
+	t.Logf("bounds passed %d, Ticks at a bound %d", reach.boundsPassed, reach.boundTicks)
 }
 
 // TestPropCheckers checks that each checker finds the rule it is about broken, on steps made up for it,
@@ -1893,6 +2017,12 @@ func TestPropCheckers(t *testing.T) {
 			sm := newSlotModel(cfg, timing)
 			sm.vac.streaks = []vacancyStreak{{on: true}}
 			return checkSlots(sm, propStep{m: m, prior: live, st: live, in: core.Tick{}})
+		}},
+		{"no wake by a boundary reading", "want a wake by the boundary reading 1s", func() error {
+			sm := newSlotModel(cfg, timing)
+			wall := mc.Wall(0)
+			sm.applied, sm.appliedWall, sm.viewApplied = core.View{Members: []core.Member{{ID: "m2", Slot: -1, LeaveAt: wall.Add(time.Second)}}}, wall, true
+			return checkBounds(sm, propStep{m: m, prior: live, st: live, in: core.Tick{}, wake: 2 * time.Second, armed: true})
 		}},
 	}
 	for _, tc := range tests {
