@@ -35,9 +35,10 @@ type AssignerSpace struct {
 // wall-clock time advanced by the readings since the view was applied. A slot that the applied
 // views have shown vacant for Timing.SlotGrace, by the Assigner's readings, drops out of the
 // placement keys until a view shows it held. The assignment is recomputed when a view is
-// applied and when a slot's vacancy expires or ends, and at no other reading: a member's JoinAt
-// or LeaveAt that passes between two such readings takes effect at the next one, as on a
-// member.
+// applied, when a slot's vacancy expires or ends, and, in a view without slots, at the reading at
+// which a member's JoinAt or LeaveAt comes: the view's reading plus the time from the view's
+// wall-clock time to that instant, when it is after the view's wall-clock time and less than
+// 2^62 ns after it. A reading that passes several of these recomputes once, at that reading.
 //
 // An Assigner reads no clock and starts nothing: the caller feeds it views and readings, which
 // never go backwards. It is not safe for concurrent use.
@@ -64,6 +65,11 @@ type Assigner struct {
 
 	// keys holds the placement keys of the last computation, nil for none.
 	keys []string
+
+	// bounds holds the boundary readings of the applied view, ascending and distinct, as a
+	// machine's (MCH-350), and next the index of the first one after the latest recompute.
+	bounds []time.Duration
+	next   int
 
 	// dirty reports that the assignments no longer match the applied view and the vacancies.
 	dirty bool
@@ -111,6 +117,7 @@ func (a *Assigner) ApplyView(v View, reading time.Duration, wall time.Time) bool
 	if v.Version >= a.view.Version && v.Validate() == nil {
 		a.view = v
 		a.wall, a.appliedAt = wall.Round(0), a.now
+		a.bounds, a.next = appendBounds(a.bounds[:0], v, a.wall, a.appliedAt), 0
 		a.dirty = true
 		a.trackVacancy()
 	}
@@ -118,17 +125,22 @@ func (a *Assigner) ApplyView(v View, reading time.Duration, wall time.Time) bool
 }
 
 // Tick moves the clock to reading and reports whether the assignment of any space changed:
-// a slot's vacancy may have expired. Tick panics if reading is before an earlier reading.
+// a slot's vacancy may have expired, or a member's JoinAt or LeaveAt come. Tick panics if
+// reading is before an earlier reading.
 func (a *Assigner) Tick(reading time.Duration) bool {
 	a.advance(reading)
 	return a.step()
 }
 
 // NextWake returns the earliest reading at which Tick can change an assignment, and true, or
-// 0 and false when no later reading can: the next expiry of a slot's vacancy.
+// 0 and false when no later reading can: the next expiry of a slot's vacancy, or the next reading
+// at which a member's JoinAt or LeaveAt comes.
 func (a *Assigner) NextWake() (time.Duration, bool) {
 	var at time.Duration
 	armed := false
+	if a.next < len(a.bounds) {
+		at, armed = a.bounds[a.next], true
+	}
 	for _, vac := range a.vacancy {
 		if vac.streak && !vac.expired {
 			if t := vac.since + a.timing.SlotGrace; !armed || t < at {
@@ -171,7 +183,8 @@ func (a *Assigner) advance(reading time.Duration) {
 }
 
 // step expires the vacancies that are due and recomputes the assignments if anything changed
-// them, as phases B and C of a machine's step do. It reports whether an assignment changed.
+// them or a boundary reading has passed since the latest recompute, as phases B and C of a
+// machine's step do. It reports whether an assignment changed.
 func (a *Assigner) step() bool {
 	for s := range a.vacancy {
 		vac := &a.vacancy[s]
@@ -180,7 +193,12 @@ func (a *Assigner) step() bool {
 			a.dirty = true
 		}
 	}
-	if !a.dirty {
+	passed := false
+	for a.next < len(a.bounds) && a.bounds[a.next] <= a.now {
+		a.next++
+		passed = true
+	}
+	if !a.dirty && !passed {
 		return false
 	}
 	a.dirty = false

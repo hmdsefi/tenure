@@ -292,13 +292,14 @@ func dashJoin(ss []string) string {
 // TestATRTR02AssignerDigest checks the assigner case (AT-RTR-02): its count and first line,
 // that after every step the Assigner's assignment equals that of a machine that holds no slot
 // and does not drain, fed the same inputs, and that the sequences reach a vacancy expiry, an
-// ignored view and a view with no slots after one with slots.
+// ignored view, a view with no slots after one with slots and a reading past a boundary reading,
+// where both recompute.
 func TestATRTR02AssignerDigest(t *testing.T) {
 	lines := caseLines(t, "assigner")
 	if want := assignerSequences * assignerSeqSteps; len(lines) != want {
 		t.Fatalf("assigner has %d lines, want %d", len(lines), want)
 	}
-	const first = "0 1 view 0 wall 0 version 1 slots 0 - members m0:-1:l19999999,m1:-1,m2:-1 | true wake - keys m0,m1,m2 " +
+	const first = "0 1 view 0 wall 0 version 1 slots 0 - members m0:-1:l19999999,m1:-1,m2:-1 | true wake 19999999 keys m0,m1,m2 " +
 		"orders m1,m1,m2,m2,m1,m0,m0,m2 markets m2,m2,m1,m0,m1,m0,m0,m0,m2,m1,m0,m2,m0,m2,m1,m1 one m2"
 	if lines[0] != first {
 		t.Errorf("first assigner line = %q, want %q", lines[0], first)
@@ -309,13 +310,18 @@ func TestATRTR02AssignerDigest(t *testing.T) {
 		specs[i] = core.SpaceSpec{Name: s.Name, Shards: s.Shards}
 	}
 	var m *core.Machine
-	var expiries, ignored, unslotted int
+	var applied boundView
+	var expiries, ignored, unslotted, passed int
 	var slotted bool
 	assignerSteps(func(seq, n int, in assignerInput, a *core.Assigner, changed bool) {
 		if n == 1 {
 			m = core.NewMachine(core.MachineConfig{Holder: "router/h", Member: "router", Spaces: specs, Timing: assignerDigestTiming})
-			slotted = false
+			applied, slotted = boundView{}, false
 		}
+		if applied.passed(in.now) {
+			passed++
+		}
+		applied.last = in.now
 		if in.tick {
 			m.Step(core.Tick{Now: in.now})
 			if changed {
@@ -330,6 +336,7 @@ func TestATRTR02AssignerDigest(t *testing.T) {
 					unslotted++
 				}
 				slotted = in.view.Slots > 0
+				applied = boundView{view: in.view, wall: in.wall.Round(0), at: in.now, last: in.now}
 			}
 		}
 		for _, s := range assignerDigestSpaces {
@@ -338,7 +345,36 @@ func TestATRTR02AssignerDigest(t *testing.T) {
 			}
 		}
 	})
-	if expiries == 0 || ignored == 0 || unslotted == 0 {
-		t.Errorf("the sequences reach %d vacancy expiries, %d ignored views and %d views dropping the slots; want at least one of each", expiries, ignored, unslotted)
+	if expiries == 0 || ignored == 0 || unslotted == 0 || passed == 0 {
+		t.Errorf("the sequences reach %d vacancy expiries, %d ignored views, %d views dropping the slots and %d readings past a bound; want at least one of each",
+			expiries, ignored, unslotted, passed)
 	}
+}
+
+// boundView is the view a machine has applied, with its wall-clock time without a monotonic
+// reading, the reading at which it was applied, and the latest reading since.
+type boundView struct {
+	view     core.View
+	wall     time.Time
+	at, last time.Duration
+}
+
+// passed reports whether a boundary reading of the view lies after the latest reading and at or
+// before now: at + b.Sub(wall) for a member's JoinAt or LeaveAt b with 0 < b.Sub(wall) < 2^62 ns,
+// in a view without slots. A machine and an Assigner recompute their assignment there.
+func (v boundView) passed(now time.Duration) bool {
+	if v.view.Slots != 0 {
+		return false
+	}
+	for _, m := range v.view.Members {
+		for _, b := range []time.Time{m.JoinAt, m.LeaveAt} {
+			if b.IsZero() {
+				continue
+			}
+			if d := b.Sub(v.wall); d > 0 && d < 1<<62 && v.last < v.at+d && v.at+d <= now {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -31,9 +31,10 @@ var errUnknownSpace = errors.New("tenure: unknown space")
 // goroutines do not slow each other down. A Router's methods are safe for concurrent use.
 //
 // The table equals each member's own Node.Route once the Router and the member have applied
-// the same view. In a group with slots, shards are placed on slots, so the Router needs views
-// that carry the slot data, as a member's merged view does; a Membership whose views have no
-// slots gives a table by member ID.
+// the same view. Like a member, the Router changes the table when a vacant slot's grace ends and
+// when a member's JoinAt or LeaveAt comes, without waiting for a new view. In a group with slots,
+// shards are placed on slots, so the Router needs views that carry the slot data, as a member's
+// merged view does; a Membership whose views have no slots gives a table by member ID.
 type Router struct {
 	spaces []*RouteSpace          // in the order NewRouter was given them
 	byName map[string]*RouteSpace // never changed after NewRouter
