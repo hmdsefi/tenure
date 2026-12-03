@@ -27,7 +27,7 @@ var mutants = []struct {
 	{"meta-alias", []string{"Join/MetaCopy"}},
 	{"twice-join", []string{"Join/Twice"}},
 	{"no-validate", []string{"Join/Invalid"}},
-	{"noop-views", []string{"Draining/Noop"}},
+	{"noop-views", []string{"Draining/Noop", "LeaveAt/Set"}},
 	{"drain-before-join", []string{"Draining/BeforeJoin"}},
 	{"leave-open", []string{"Leave/Closed"}},
 	{"leave-keeps-channels", []string{"Leave/Closed"}},
@@ -37,11 +37,19 @@ var mutants = []struct {
 	{"hide-unjoined", []string{"Watch/WithoutJoin"}},
 	{"filter-schedule", []string{"Schedule/NoFilter"}},
 	{"time-views", []string{"Schedule/NoTimeViews"}},
+	{"drop-times", []string{
+		"Schedule/Verbatim", "Schedule/NoFilter", "Schedule/NoTimeViews", "LeaveAt/Set",
+	}},
+	{"leaveat-any-time", []string{"LeaveAt/Set"}},
+	{"leaveat-unjoined", []string{"LeaveAt/Set"}},
+	{"leaveat-no-clear", []string{"LeaveAt/Set"}},
+	{"leaveat-refused-view", []string{"LeaveAt/Set"}},
 }
 
-// baselines are the memberships the suite must pass: "none" has no defect, and
-// "hide-unjoined-not-observer" is hide-unjoined declared with Listed and Observer false.
-var baselines = []string{"none", "hide-unjoined-not-observer"}
+// baselines are the memberships the suite must pass: "none" has no defect,
+// "hide-unjoined-not-observer" is hide-unjoined declared with Listed and Observer false, and
+// "ms-times" keeps JoinAt and LeaveAt only to the millisecond, as an adapter may.
+var baselines = []string{"none", "hide-unjoined-not-observer", "ms-times"}
 
 // failureLine is the form of every log line of a mutant child.
 var failureLine = regexp.MustCompile(`^\s+\S+\.go:\d+: (\w+\(.*\) = .*, want .*|view \d+ on \w+: .*, want .*)$`)
@@ -205,6 +213,14 @@ func (m *mutant) Join(ctx context.Context, self core.Member) error {
 	if !g.has("meta-alias") {
 		stored = copyMember(self)
 	}
+	// "drop-times" forgets JoinAt and LeaveAt; "ms-times" keeps them to the millisecond.
+	switch {
+	case g.has("drop-times"):
+		stored.JoinAt, stored.LeaveAt = time.Time{}, time.Time{}
+	case g.has("ms-times"):
+		stored.JoinAt = stored.JoinAt.Truncate(time.Millisecond)
+		stored.LeaveAt = stored.LeaveAt.Truncate(time.Millisecond)
+	}
 	next := slices.Clone(g.members)
 	i, found := g.index(self.ID)
 	switch {
@@ -281,6 +297,10 @@ func (m *mutant) SetDraining(ctx context.Context, draining bool) error {
 	return nil
 }
 
+// LeaveAt follows static's rules, except: "leaveat-unjoined" returns nil before Join,
+// "leaveat-no-clear" ignores the zero time, "leaveat-any-time" accepts a time not after JoinAt,
+// "leaveat-refused-view" sends a view when it refuses one, and "ms-times" truncates t to the
+// millisecond.
 func (m *mutant) LeaveAt(ctx context.Context, t time.Time) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -291,11 +311,21 @@ func (m *mutant) LeaveAt(ctx context.Context, t time.Time) error {
 	switch {
 	case m.closed:
 		return tenure.ErrClosed
+	case m.self == "" && g.has("leaveat-unjoined"):
+		return nil
 	case m.self == "":
 		return errors.New("mutant: not joined")
+	case t.IsZero() && g.has("leaveat-no-clear"):
+		return nil
+	case g.has("ms-times"):
+		t = t.Truncate(time.Millisecond)
 	}
 	i, _ := g.index(m.self)
-	if j := g.members[i].JoinAt; !t.IsZero() && !j.IsZero() && !t.After(j) {
+	j := g.members[i].JoinAt
+	if !t.IsZero() && !j.IsZero() && !t.After(j) && !g.has("leaveat-any-time") {
+		if g.has("leaveat-refused-view") {
+			g.send()
+		}
 		return fmt.Errorf("mutant: LeaveAt is not after JoinAt: %w", core.ErrInvalidMember)
 	}
 	next := slices.Clone(g.members)
