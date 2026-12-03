@@ -535,6 +535,8 @@ func TestK8S900LeaveAt(t *testing.T) {
 	// The same instant in another location is the value set already.
 	for _, set := range []struct{ t, again time.Time }{
 		{at, at.In(time.FixedZone("UTC+2", 2*60*60))},
+		// Nanoseconds and the location are kept to the instant.
+		{at.Add(123456789).In(time.FixedZone("UTC-5", -5*60*60)), at.Add(123456789)},
 		{time.Time{}, time.Time{}},
 	} {
 		before := fakeGet(t, client, name)
@@ -560,6 +562,41 @@ func TestK8S900LeaveAt(t *testing.T) {
 		}
 	}
 
+	// A failed write names the leave-at op and keeps the value unset, so the next call writes.
+	internal := apierrors.NewInternalError(errors.New("injected"))
+	var failing atomic.Bool
+	failing.Store(true)
+	client.PrependReactor("update", resourceLeases, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return failing.Load(), nil, internal
+	})
+	if err := a.LeaveAt(ctx, at); err == nil || err.Error() != "k8s: leave-at "+name+": "+internal.Error() {
+		t.Errorf("LeaveAt with a failing update = %v, want k8s: leave-at %s: %v", err, name, internal)
+	}
+	failing.Store(false)
+	client.ClearActions()
+	if err := a.LeaveAt(ctx, at); err != nil || len(writes(client)) != 1 {
+		t.Errorf("LeaveAt after a failed write = %v with writes %v, want nil and one", err, writes(client))
+	}
+	// SetDraining keeps the LeaveAt that LeaveAt set, and LeaveAt the Draining.
+	if err := a.SetDraining(ctx, true); err != nil {
+		t.Fatalf("SetDraining: %v", err)
+	}
+	both := m
+	both.LeaveAt, both.Draining = at, true
+	if l := fakeGet(t, client, name); l == nil || l.Annotations[annotationMember] != encodeMember(both) {
+		t.Errorf("Lease after LeaveAt and SetDraining: %+v, want the record %s", l, encodeMember(both))
+	}
+	if err := a.LeaveAt(ctx, time.Time{}); err != nil {
+		t.Fatalf("LeaveAt(zero): %v", err)
+	}
+	both.LeaveAt = time.Time{}
+	if l := fakeGet(t, client, name); l == nil || l.Annotations[annotationMember] != encodeMember(both) {
+		t.Errorf("Lease after clearing LeaveAt while draining: %+v, want the record %s", l, encodeMember(both))
+	}
+	if err := a.SetDraining(ctx, false); err != nil {
+		t.Fatalf("SetDraining(false): %v", err)
+	}
+
 	// A deleted Lease is created again, with the record and no holder.
 	if err := client.CoordinationV1().Leases("default").Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
 		t.Fatalf("delete: %v", err)
@@ -583,6 +620,32 @@ func TestK8S900LeaveAt(t *testing.T) {
 	}
 	if got := client.Actions(); len(got) != 0 {
 		t.Errorf("requests %v, want none", got)
+	}
+}
+
+// TestK8S900LeaveAtOwnView checks on a fake client whose watch delivers no event that the
+// Adapter's own views show what LeaveAt wrote at once, without waiting for the watch.
+func TestK8S900LeaveAtOwnView(t *testing.T) {
+	ctx := t.Context()
+	client := newFake()
+	client.PrependWatchReactor(resourceLeases, func(k8stesting.Action) (bool, watch.Interface, error) {
+		return true, watch.NewFake(), nil
+	})
+	a := fakeAdapter(t, client)
+	mustJoin(t, a, member("pod-0"))
+	// The heartbeat writes nothing while a session holds the Lease.
+	mustKeepAlive(t, a, "pod-0/1")
+	closeAtEnd(t, a, "pod-0/1")
+	w := watchView(t, ctx, a, "a")
+	w.waitFor(time.Second, "pod-0", listing("pod-0"))
+	at := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	for _, set := range []time.Time{at, {}} {
+		if err := a.LeaveAt(ctx, set); err != nil {
+			t.Fatalf("LeaveAt(%v): %v", set, err)
+		}
+		w.waitFor(time.Second, fmt.Sprintf("pod-0 leaving at %v", set), func(v core.View) bool {
+			return listing("pod-0")(v) && v.Members[0].LeaveAt.Equal(set)
+		})
 	}
 }
 
@@ -624,6 +687,22 @@ func TestATK8S36Propagation(t *testing.T) {
 				t.Fatalf("CloseSession %s: %v", h, err)
 			}
 		}
+		check(t, client, a, 750*time.Millisecond)
+	})
+
+	t.Run("expired session", func(t *testing.T) {
+		// A session that expired, LeaseDuration after its latest write, no longer counts, though
+		// nothing has ended it yet.
+		client := newFake()
+		clk := newFakeClock()
+		a := fakeAdapter(t, client, WithWatchLatency(250*time.Millisecond), withClock(clk.now))
+		if err := a.KeepAlive(t.Context(), "pod-0/1", core.DefaultTiming); err != nil {
+			t.Fatalf("KeepAlive: %v", err)
+		}
+		closeAtEnd(t, a, "pod-0/1")
+		clk.advance(core.DefaultTiming.LeaseDuration - time.Nanosecond)
+		check(t, client, a, core.DefaultTiming.RetryPeriod+250*time.Millisecond)
+		clk.advance(time.Nanosecond)
 		check(t, client, a, 750*time.Millisecond)
 	})
 
