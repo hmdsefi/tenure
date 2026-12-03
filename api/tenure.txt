@@ -377,6 +377,18 @@ type Holding struct {
 }
     Holding is a shard record as a Store reports it.
 
+type LeaveScheduler interface {
+	// LeaveAt sets LeaveAt of the member that joined to t, or clears it when t is the zero time.
+	// It returns an error that wraps core.ErrInvalidMember when t is not after the member's
+	// JoinAt, and an error when the Membership has not joined. Setting the value it already has
+	// makes no new view. Like the methods of Membership, it returns ctx.Err() itself when ctx is
+	// done, and ErrClosed once Leave has returned nil.
+	LeaveAt(ctx context.Context, t time.Time) error
+}
+    LeaveScheduler is implemented by a Membership that can announce a planned
+    leave. Each member stops counting the leaving member once its own wall clock
+    reaches the announced time.
+
 type Member = core.Member
     Member is a member of a group, as core.Member describes it. The alias lets a
     program that uses tenure name members without importing core.

@@ -101,13 +101,16 @@ func leaveAtEnd(t *testing.T, m *Members) {
 }
 
 // TestATPGS25MembershipConformance runs the membershiptest conformance suite against Members on
-// real PostgreSQL (PGS-800), as an Observer. Only Propagation/Estimate skips: Members does not
-// implement tenure.PropagationEstimator. The acceptance test's steps were written from the
-// issue's text: the original text is unavailable.
+// real PostgreSQL (PGS-800), as an Observer. Only Propagation/Estimate and LeaveAt/Set skip:
+// Members implements neither tenure.PropagationEstimator nor tenure.LeaveScheduler. The
+// acceptance test's steps were written from the issue's text: the original text is unavailable.
 func TestATPGS25MembershipConformance(t *testing.T) {
 	postgresURL(t)
 	if _, ok := any(NewMembers(nil, "g")).(tenure.PropagationEstimator); ok {
 		t.Fatal("Members implements tenure.PropagationEstimator")
+	}
+	if _, ok := any(NewMembers(nil, "g")).(tenure.LeaveScheduler); ok {
+		t.Fatal("Members implements tenure.LeaveScheduler")
 	}
 	membershiptest.Run(t, func(t *testing.T, _ []string) membershiptest.Fixture { return membersFixture(t, nil) })
 }

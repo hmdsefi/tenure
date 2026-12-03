@@ -214,6 +214,52 @@ func TestATCOR03Eligible(t *testing.T) {
 	})
 }
 
+// TestATMEM22ScheduledIn: AT-MEM-22 (steps written from the text of issue #131). At time K, a
+// member is scheduled in exactly when K lies in its [JoinAt, LeaveAt) window: JoinAt K is in and
+// K + 1ns is out; LeaveAt K is out and K + 1ns is in; a window that is empty or reversed is
+// out; a bound that is the same instant in another location counts as that instant.
+func TestATMEM22ScheduledIn(t *testing.T) {
+	k := t0.Add(time.Hour)
+	east := time.FixedZone("east", 5*3600)
+	west := time.FixedZone("west", -7*3600)
+	tests := []struct {
+		name            string
+		joinAt, leaveAt time.Time
+		in              bool
+	}{
+		{"JoinAt K", k, time.Time{}, true},
+		{"JoinAt K+1ns", k.Add(time.Nanosecond), time.Time{}, false},
+		{"JoinAt K-1ns", k.Add(-time.Nanosecond), time.Time{}, true},
+		{"LeaveAt K", time.Time{}, k, false},
+		{"LeaveAt K+1ns", time.Time{}, k.Add(time.Nanosecond), true},
+		{"LeaveAt K-1ns", time.Time{}, k.Add(-time.Nanosecond), false},
+		{"window [K, K+1ns)", k, k.Add(time.Nanosecond), true},
+		{"empty window [K, K)", k, k, false},
+		{"reversed window [K+1ns, K)", k.Add(time.Nanosecond), k, false},
+		{"reversed window [K, K-1ns)", k, k.Add(-time.Nanosecond), false},
+		{"JoinAt K in another location", k.In(east), time.Time{}, true},
+		{"JoinAt K+1ns in another location", k.Add(time.Nanosecond).In(east), time.Time{}, false},
+		{"LeaveAt K in another location", time.Time{}, k.In(west), false},
+		{"LeaveAt K+1ns in another location", time.Time{}, k.Add(time.Nanosecond).In(west), true},
+		{"window [K, K+1ns) in two locations", k.In(west), k.Add(time.Nanosecond).In(east), true},
+	}
+	for _, tt := range tests {
+		v := View{Version: 1, Members: []Member{
+			{ID: "a", Slot: -1},
+			{ID: "s", Slot: -1, JoinAt: tt.joinAt, LeaveAt: tt.leaveAt},
+		}}
+		want := []string{"a"}
+		if tt.in {
+			want = []string{"a", "s"}
+		}
+		for _, at := range []time.Time{k, k.In(west)} {
+			if got := ids(Eligible(v, at)); !slices.Equal(got, want) {
+				t.Errorf("%s: Eligible(view, %v) = %v, want %v", tt.name, at, got, want)
+			}
+		}
+	}
+}
+
 func deepCopyMembers(ms []Member) []Member {
 	if ms == nil {
 		return nil

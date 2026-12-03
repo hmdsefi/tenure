@@ -23,9 +23,11 @@ import (
 	"github.com/hmdsefi/tenure/core"
 )
 
-// Membership is one handle on a static group. It implements tenure.Membership and
-// tenure.PropagationEstimator. A handle that has not joined still watches the group. Make one
-// with New or Share; the zero value is not usable.
+var _ tenure.LeaveScheduler = (*Membership)(nil)
+
+// Membership is one handle on a static group. It implements tenure.Membership,
+// tenure.PropagationEstimator and tenure.LeaveScheduler. A handle that has not joined still
+// watches the group. Make one with New or Share; the zero value is not usable.
 //
 // The methods are safe for concurrent use.
 type Membership struct {
@@ -180,9 +182,39 @@ func (m *Membership) SetDraining(ctx context.Context, draining bool) error {
 	return nil
 }
 
+// LeaveAt sets LeaveAt of the member m joined with to t, or clears it when t is the zero time,
+// and delivers the new view when the value changes. It checks, in order: ctx, that m has not
+// left (tenure.ErrClosed), that m has joined, and that a non-zero t is after the member's
+// JoinAt; that last error wraps core.ErrInvalidMember. The group keeps t as given, neither
+// rounded nor moved to another location. A t that is the same instant as the current value
+// makes no view and leaves the value as it is.
+func (m *Membership) LeaveAt(ctx context.Context, t time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g := m.g
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	switch {
+	case m.closed:
+		return tenure.ErrClosed
+	case m.self == "":
+		return errors.New("static: not joined")
+	}
+	i := g.index(m.self)
+	joinAt := g.members[i].JoinAt
+	if !t.IsZero() && !joinAt.IsZero() && !t.After(joinAt) {
+		return &leaveAtError{leaveAt: t, joinAt: joinAt}
+	}
+	next := slices.Clone(g.members)
+	next[i].LeaveAt = t
+	g.update(next)
+	return nil
+}
+
 // Leave removes the member m joined with, delivers the view without it, and then closes every
-// channel of m. Join, SetDraining and Watch on m then return tenure.ErrClosed. Leave returns
-// ctx.Err() when ctx is done, and nil otherwise, also before Join and when called again.
+// channel of m. Join, SetDraining, LeaveAt and Watch on m then return tenure.ErrClosed. Leave
+// returns ctx.Err() when ctx is done, and nil otherwise, also before Join and when called again.
 func (m *Membership) Leave(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -254,6 +286,21 @@ func (g *group) update(next []core.Member) {
 			w.ch <- g.view()
 		}
 	}
+}
+
+// leaveAtError is LeaveAt's refusal of a time that is not after the member's JoinAt. Its text
+// names both times, and it matches core.ErrInvalidMember without repeating that error's text.
+type leaveAtError struct {
+	leaveAt, joinAt time.Time
+}
+
+func (e *leaveAtError) Error() string {
+	return "static: LeaveAt " + e.leaveAt.Format(time.RFC3339Nano) + " is not after JoinAt " +
+		e.joinAt.Format(time.RFC3339Nano)
+}
+
+func (e *leaveAtError) Unwrap() error {
+	return core.ErrInvalidMember
 }
 
 // sameData reports whether a and b hold the same member data: Slot is ignored and Meta is
