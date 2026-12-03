@@ -60,27 +60,41 @@ func isolated(t *testing.T, id, cluster string, keys [][]byte, seed *node) *node
 	return startNode(t, id, addr, cluster, keys, addr, seed.addr)
 }
 
-// apart checks, for apartFor, that each node's views and memberlist peers list exactly the IDs
-// want gives for it.
+// apart checks, for apartFor, that each view each node delivers and each node's memberlist peers
+// list exactly the IDs want gives for it.
 func apart(t *testing.T, want map[*node][]string) {
 	t.Helper()
-	last := make(map[*node]core.View)
 	deadline := time.Now().Add(apartFor)
 	for {
 		for n, ids := range want {
-			v := drain(n.ch, last[n])
-			last[n] = v
-			if v.Version != 0 && !hasIDs(ids...)(v) {
-				t.Fatalf("view of %s: %s, want exactly %v", n.id, describe(v), ids)
-			}
-			if got := gossip.Peers(n.m); !slices.Equal(got, ids) {
-				t.Fatalf("memberlist peers of %s: %v, want exactly %v", n.id, got, ids)
-			}
+			apartOnce(t, n, ids)
 		}
 		if time.Now().After(deadline) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// apartOnce checks that every view n has delivered since the last check, and n's memberlist
+// peers now, list exactly ids.
+func apartOnce(t *testing.T, n *node, ids []string) {
+	t.Helper()
+	for {
+		select {
+		case v, ok := <-n.ch:
+			if !ok {
+				return
+			}
+			if !hasIDs(ids...)(v) {
+				t.Fatalf("view of %s: %s, want exactly %v", n.id, describe(v), ids)
+			}
+		default:
+			if got := gossip.Peers(n.m); !slices.Equal(got, ids) {
+				t.Fatalf("memberlist peers of %s: %v, want exactly %v", n.id, got, ids)
+			}
+			return
+		}
 	}
 }
 
@@ -112,8 +126,8 @@ func TestATGSP18Encryption(t *testing.T) {
 		logged(t, m2, "remote state is encrypted and encryption is not configured")
 		apart(t, map[*node][]string{m0: {"m0"}, m1: {"m1"}, m2: {"m2"}, m3: {"m3"}})
 
-		// A member with m0's key among two, the other key first, joins m0's cluster; m0
-		// decrypts what it encrypts with the first key, which m0 lacks.
+		// A member with m0's key first and another key second joins m0's cluster: it encrypts
+		// with m0's key, and m0 never uses the second one.
 		m4 := startNode(t, "m4", addrOf(freePort(t)), "", [][]byte{key1, key2}, m0.addr)
 		waitView(t, m4.ch, "m0 and m4 on m4", hasIDs("m0", "m4"))
 		waitView(t, m0.ch, "m0 and m4 on m0", hasIDs("m0", "m4"))
@@ -127,18 +141,42 @@ func TestATGSP18Encryption(t *testing.T) {
 				r.restart(i, keys)
 			}
 		}
-		// Only K2 is left: a member with K1 alone is turned away.
+		// Only K2 is left: a member with K1 alone is turned away, and stays out.
 		old := isolated(t, "m9", "", [][]byte{key1}, r.nodes[0])
 		logged(t, r.nodes[0], "no installed keys could decrypt the message")
+		r.apart(old)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if len(r.errs) > 0 {
 			t.Fatalf("during the rotation:\n%s", strings.Join(r.errs, "\n"))
 		}
-		if got := gossip.Peers(old.m); !slices.Equal(got, []string{"m9"}) {
-			t.Fatalf("memberlist peers of m9 with K1 alone: %v, want [m9]", got)
-		}
 	})
+}
+
+// apart checks, for apartFor, that stranger's views and peers list only stranger, and that the
+// latest view and the peers of every member of r list exactly r's members.
+func (r *rotation) apart(stranger *node) {
+	r.t.Helper()
+	ids := r.ids()
+	deadline := time.Now().Add(apartFor)
+	for {
+		for _, n := range r.nodes {
+			if got := gossip.Peers(n.m); !slices.Equal(got, ids) {
+				r.t.Fatalf("memberlist peers of %s: %v, want exactly %v", n.id, got, ids)
+			}
+			r.mu.Lock()
+			v := r.last[n.id]
+			r.mu.Unlock()
+			if !hasIDs(ids...)(v) {
+				r.t.Fatalf("view of %s: %s, want exactly %v", n.id, describe(v), ids)
+			}
+		}
+		apartOnce(r.t, stranger, []string{stranger.id})
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // rotation is a cluster whose members restart one at a time with new keys. A goroutine per member

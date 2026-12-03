@@ -57,8 +57,8 @@
 // encrypted ones, so members without a key in common, or an encrypted and an unencrypted member,
 // never see each other. To replace key K1 with K2, restart the members one at a time three
 // times: first with [K1, K2], so every member can read K2; then with [K2, K1], so they encrypt
-// with K2; and last with [K2] alone. Every member stays in the views throughout, apart from the
-// one restarting.
+// with K2; and last with [K2] alone. Finish each round on every member before starting the next.
+// Every member stays in the views throughout, apart from the one restarting.
 //
 // Config.Cluster labels every message, and a member accepts only messages with its own label, so
 // members with different labels, or a labeled and an unlabeled member, never see each other. Give
