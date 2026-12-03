@@ -36,6 +36,10 @@ var caseNames = []string{
 	"Leave/Closed",
 	"Leave/BeforeJoin",
 	"Propagation/Estimate",
+	"Schedule/Verbatim",
+	"Schedule/NoFilter",
+	"Schedule/NoTimeViews",
+	"LeaveAt/Set",
 }
 
 // wantIDs are the IDs Run passes to newMembership.
@@ -82,9 +86,20 @@ func TestCaseNames(t *testing.T) {
 	}
 }
 
-// hidden is a Membership that shows only the tenure.Membership methods of the one it wraps, so
-// it does not implement tenure.PropagationEstimator.
-type hidden struct{ tenure.Membership }
+// hidden is a Membership that shows only the tenure.Membership and tenure.LeaveScheduler
+// methods of the one it wraps, so it does not implement tenure.PropagationEstimator.
+type hidden struct {
+	tenure.Membership
+	tenure.LeaveScheduler
+}
+
+// noScheduler is a Membership that shows only the tenure.Membership and
+// tenure.PropagationEstimator methods of the one it wraps, so it does not implement
+// tenure.LeaveScheduler.
+type noScheduler struct {
+	tenure.Membership
+	tenure.PropagationEstimator
+}
 
 // badFixtures are the fixtures every case must fail on, each with the one message every case
 // logs. Each breaks one rule of the static fixture.
@@ -124,9 +139,25 @@ func TestChildFixtureChecks(t *testing.T) {
 func TestChildHiddenEstimator(t *testing.T) {
 	skipUnlessChild(t)
 	membershiptest.Run(t, func(t *testing.T, ids []string) membershiptest.Fixture {
-		f := newStatic(t, ids)
-		next := f.New
-		f.New = func() tenure.Membership { return hidden{next()} }
+		f, g := newStatic(t, ids), newGroup(t, ids)
+		f.New = func() tenure.Membership {
+			m := g.Share()
+			return hidden{m, m}
+		}
+		return f
+	})
+}
+
+// TestChildHiddenScheduler runs the suite on the static fixture with LeaveScheduler hidden. It
+// is child-only.
+func TestChildHiddenScheduler(t *testing.T) {
+	skipUnlessChild(t)
+	membershiptest.Run(t, func(t *testing.T, ids []string) membershiptest.Fixture {
+		f, g := newStatic(t, ids), newGroup(t, ids)
+		f.New = func() tenure.Membership {
+			m := g.Share()
+			return noScheduler{m, m}
+		}
 		return f
 	})
 }
