@@ -79,6 +79,26 @@ func appendBytes(b []byte, s string) []byte {
 	return append(b, s...)
 }
 
+// leaveAtRoom is the room GSP-130 keeps for a LeaveAt set after Join: its flag needs no byte,
+// and the varint of a Unix millisecond time takes at most 10 bytes.
+const leaveAtRoom = binary.MaxVarintLen64
+
+// memberSize returns the size GSP-130 limits: the encoding of m without LeaveAt, plus the room
+// for a LeaveAt set later.
+func memberSize(m core.Member) int {
+	m.LeaveAt = time.Time{}
+	return len(encodeMember(m)) + leaveAtRoom
+}
+
+// checkSize returns an error wrapping ErrMemberTooLarge when memberSize(m) exceeds
+// MaxMemberData.
+func checkSize(m core.Member) error {
+	if n := memberSize(m); n > MaxMemberData {
+		return fmt.Errorf("%w: %d bytes including room for LeaveAt, limit %d", ErrMemberTooLarge, n, MaxMemberData)
+	}
+	return nil
+}
+
 // Decoding errors. decodeMember wraps them as "gossip: member data: <reason>".
 var (
 	errEmpty     = errors.New("empty")
