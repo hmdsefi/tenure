@@ -41,6 +41,11 @@ jobs:
         with:
           version: v2.14.0
           working-directory: etcd
+      - name: golangci-lint (gossip)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          working-directory: gossip
       - name: golangci-lint (examples)
         uses: golangci/golangci-lint-action@v9
         with:

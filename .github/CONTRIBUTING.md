@@ -103,6 +103,9 @@ finds its server through one environment variable and skips when the variable is
 | `TENURE_TEST_ETCD` | comma-separated etcd client endpoints | `etcd` tests |
 | `TENURE_TEST_EXTERNAL` | `1` makes a missing server variable fail the test instead of skipping it; empty or `0` skips | every test that needs a server |
 
+The `gossip` module's tests need no server: they run their members on free ports of
+`127.0.0.1`, and CI runs them in the nested-modules job.
+
 CI sets `TENURE_TEST_EXTERNAL=1`, so a misspelled variable fails the job instead of skipping the
 tests. These commands start the same servers CI starts, wait until each one is ready, run the
 tests and remove the server.
