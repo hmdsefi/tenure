@@ -2801,9 +2801,9 @@ func TestViewAssignments(t *testing.T) {
 			check: all(viewVersionIs(1), assignmentIs("s", "m2"), unwanted),
 		},
 		{
-			name:  "the placement counts from Wall: a member before its JoinAt gets nothing",
+			name:  "the placement counts from Wall: a member before its JoinAt gets nothing, until its JoinAt",
 			view:  core.View{Version: 1, Members: []core.Member{{ID: "m1", Slot: -1, JoinAt: wall.Add(time.Second)}}},
-			want:  []core.Action{wakeAt(2000)},
+			want:  []core.Action{wakeAt(1200)},
 			check: all(assignmentIs("s", ""), unwanted),
 		},
 		{
@@ -2815,7 +2815,7 @@ func TestViewAssignments(t *testing.T) {
 		{
 			name: "the placement counts from Wall: a member inside its window gets the shard",
 			view: core.View{Version: 1, Members: []core.Member{{ID: "m1", Slot: -1, JoinAt: wall, LeaveAt: wall.Add(time.Second)}}},
-			want: []core.Action{acquireS0(), wakeAt(2000)},
+			want: []core.Action{acquireS0(), wakeAt(1200)},
 			check: all(
 				assignmentIs("s", "m1"),
 				shardIs(0, core.ShardStatus{State: core.ShardStateAcquiring, Since: mc.Ms(200), Wanted: true}),
@@ -7266,13 +7266,14 @@ func TestViewPlacementTime(t *testing.T) {
 		}
 	})
 
-	// The member becomes eligible one second after the view applied. An ignored view changes neither
-	// W, nor A, nor the applied view.
+	// The member becomes eligible one second after the view applied, at the boundary reading @1.2,
+	// which the machine wakes for. An ignored view changes neither W, nor A, nor the applied view, nor
+	// that reading. A recompute before it still finds the member outside its window.
 	t.Run("at a later recompute", func(t *testing.T) {
 		ignoredView := func(v core.View) []mc.Step {
 			return []mc.Step{{
 				Input: core.ViewChanged{Now: mc.Ms(300), View: v, Wall: wall.Add(time.Hour)},
-				Want:  []core.Action{wakeAt(2000)},
+				Want:  []core.Action{wakeAt(1200)},
 			}}
 		}
 		tests := []struct {
@@ -7289,10 +7290,10 @@ func TestViewPlacementTime(t *testing.T) {
 					[]mc.Step{
 						keepAlive(0, 2000),
 						renewed(100, 0, extended(10000), wakeAt(2000)),
-						viewed(200, joins(5, wall.Add(time.Second)), wakeAt(2000)),
+						viewed(200, joins(5, wall.Add(time.Second)), wakeAt(1200)),
 					},
 					tc.ignored,
-					[]mc.Step{tick(1199, wakeAt(2000))},
+					[]mc.Step{tick(1199, wakeAt(1200))},
 				)
 				n := len(steps)
 				steps = append(steps, tick(1200, acquireS0(), wakeAt(2000)))
@@ -7305,15 +7306,16 @@ func TestViewPlacementTime(t *testing.T) {
 		}
 	})
 
+	// The boundary reading counts from A too: @6, not @2.
 	t.Run("A is the machine's reading when the input's is older", func(t *testing.T) {
 		older := mc.Wall(mc.Ms(1000))
 		runSteps(t, scenario(
 			keepAlive(5000, 7000),
 			mc.Step{
 				Input: core.ViewChanged{Now: mc.Ms(1000), View: joins(1, older.Add(time.Second)), Wall: older},
-				Want:  []core.Action{wakeAt(7000)},
+				Want:  []core.Action{wakeAt(6000)},
 			},
-			tick(5999, wakeAt(7000)),
+			tick(5999, wakeAt(6000)),
 			tick(6000, wakeAt(7000)),
 		), stepChecks{
 			2: emptyThenMark,
