@@ -290,44 +290,117 @@ func TestAssignerVacancyExpiresOnView(t *testing.T) {
 	checkAssigner(t, a, "slot-0")
 }
 
+// TestAssignerBounds checks that the Assigner recomputes at the boundary readings of its view, as
+// a machine does (MCH-350, MCH-320): NextWake names the next one, a tick at it recomputes, a tick
+// 1ns before does not, and a later view replaces the readings with its own.
 func TestAssignerBounds(t *testing.T) {
 	a := newTestAssigner(t)
+	// Applied at reading 2s with the wall-clock time assignerWall: bounds at W+5s and W+10s are
+	// the readings 7s and 12s.
 	v := View{Version: 1, Members: []Member{
 		{ID: "n1", Slot: -1, LeaveAt: assignerWall.Add(10 * time.Second)},
 		{ID: "n2", Slot: -1},
 		{ID: "n3", Slot: -1, JoinAt: assignerWall.Add(5 * time.Second)},
 	}}
-	a.ApplyView(v, 0, assignerWall)
+	a.Tick(2 * time.Second)
+	a.ApplyView(v, 2*time.Second, assignerWall)
 	checkAssigner(t, a, "n1", "n2")
-	checkWake(t, a, 0, false) // a bound is no wake: the machine recomputes only on its triggers
+	checkWake(t, a, 7*time.Second, true)
 
-	// The JoinAt bound passes between two ticks: the assignment keeps the view's until the next
-	// view, as a member's does.
-	if a.Tick(4 * time.Second) {
-		t.Fatal("Tick before JoinAt = true")
+	if a.Tick(7*time.Second - 1) {
+		t.Fatal("Tick 1ns before JoinAt = true")
 	}
-	if a.Tick(6 * time.Second) {
-		t.Fatal("Tick after JoinAt = true")
+	checkWake(t, a, 7*time.Second, true)
+	if !a.Tick(7 * time.Second) {
+		t.Fatal("Tick at JoinAt = false")
 	}
-	checkAssigner(t, a, "n1", "n2")
+	checkAssigner(t, a, "n1", "n2", "n3")
+	checkWake(t, a, 12*time.Second, true)
 
-	// The next view is judged at its own wall-clock time: n3 has joined.
+	// A later view replaces the readings: the same LeaveAt, from a view 1s ahead of the clock.
 	v.Version = 2
-	if !a.ApplyView(v, 6*time.Second, assignerWall.Add(6*time.Second)) {
-		t.Fatal("view after JoinAt: ApplyView = false")
+	if a.ApplyView(v, 8*time.Second, assignerWall.Add(7*time.Second)) {
+		t.Fatal("same members: ApplyView = true")
 	}
-	checkAssigner(t, a, "n1", "n2", "n3")
-
-	// The LeaveAt bound passes between two ticks, and the next view drops n1.
-	if a.Tick(9*time.Second) || a.Tick(11*time.Second) {
-		t.Fatal("Tick across LeaveAt = true")
-	}
-	checkAssigner(t, a, "n1", "n2", "n3")
-	v.Version = 3
-	if !a.ApplyView(v, 11*time.Second, assignerWall.Add(11*time.Second)) {
-		t.Fatal("view after LeaveAt: ApplyView = false")
+	checkWake(t, a, 11*time.Second, true)
+	if !a.Tick(11 * time.Second) {
+		t.Fatal("Tick at LeaveAt = false")
 	}
 	checkAssigner(t, a, "n2", "n3")
+	checkWake(t, a, 0, false)
+
+	// One tick past several bounds recomputes once, at its reading.
+	b := newTestAssigner(t)
+	v.Version = 1
+	b.ApplyView(v, 0, assignerWall)
+	checkWake(t, b, 5*time.Second, true)
+	if !b.Tick(20 * time.Second) {
+		t.Fatal("Tick past both bounds = false")
+	}
+	checkAssigner(t, b, "n2", "n3")
+	checkWake(t, b, 0, false)
+}
+
+// TestAssignerBoundRules checks which bounds are boundary readings, as TestBoundaryRules does for
+// the machine: bounds at or before W, bounds 2^62 ns or more after it, bounds of a view with slots
+// and readings past the clock's ceiling wake nothing.
+func TestAssignerBoundRules(t *testing.T) {
+	var none time.Time
+	view := func(join, leave time.Time) View {
+		return View{Version: 1, Members: []Member{
+			{ID: "n1", Slot: -1},
+			{ID: "n2", Slot: -1, JoinAt: join, LeaveAt: leave},
+		}}
+	}
+	slotted := slotView(1, "n1", "n2")
+	slotted.Members[1].JoinAt = assignerWall.Add(time.Second)
+	const limit = time.Duration(1) << 62
+	tests := []struct {
+		name  string
+		view  View
+		at    time.Duration // the reading of the view
+		want  time.Duration
+		armed bool
+	}{
+		{"a JoinAt", view(assignerWall.Add(time.Second), none), 0, time.Second, true},
+		{"a LeaveAt", view(none, assignerWall.Add(time.Second)), 0, time.Second, true},
+		{"1ns after W", view(assignerWall.Add(1), none), time.Hour, time.Hour + 1, true},
+		{"the earliest of several members' bounds", View{Version: 1, Members: []Member{
+			{ID: "n1", Slot: -1, JoinAt: assignerWall.Add(1500 * time.Millisecond), LeaveAt: assignerWall.Add(1700 * time.Millisecond)},
+			{ID: "n2", Slot: -1, LeaveAt: assignerWall.Add(1100 * time.Millisecond)},
+			{ID: "n3", Slot: -1, JoinAt: assignerWall.Add(1100 * time.Millisecond)},
+		}}, 0, 1100 * time.Millisecond, true},
+		{"the same instant in another location", view(assignerWall.Add(time.Second).In(time.FixedZone("UTC+1", 3600)), none), 0, time.Second, true},
+		{"a bound at W wakes nothing", view(assignerWall, none), 0, 0, false},
+		{"bounds before W wake nothing", view(assignerWall.Add(-time.Second), assignerWall.Add(-1)), 0, 0, false},
+		{"2^62 ns - 1ns wakes", view(assignerWall.Add(limit-1), none), 0, limit - 1, true},
+		{"2^62 ns wakes nothing", view(assignerWall.Add(limit), none), 0, 0, false},
+		{"a view with slots wakes nothing", slotted, 0, 0, false},
+		{"at the clock's ceiling", view(assignerWall.Add(time.Second), none), maxReading - time.Second, maxReading, true},
+		{"past the clock's ceiling", view(assignerWall.Add(time.Second+1), none), maxReading - time.Second, 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAssigner(t)
+			a.ApplyView(tc.view, tc.at, assignerWall)
+			checkWake(t, a, tc.want, tc.armed)
+		})
+	}
+
+	// The readings belong to the applied view: an ignored view keeps them, a newer one without
+	// bounds drops them.
+	t.Run("views replace the readings", func(t *testing.T) {
+		a := newTestAssigner(t)
+		a.ApplyView(view(assignerWall.Add(time.Second), none), 0, assignerWall)
+		older := view(none, none)
+		older.Version = 0
+		a.ApplyView(older, 0, assignerWall)
+		checkWake(t, a, time.Second, true)
+		newer := view(none, none)
+		newer.Version = 2
+		a.ApplyView(newer, 0, assignerWall)
+		checkWake(t, a, 0, false)
+	})
 }
 
 func TestAssignerBackwardsPanics(t *testing.T) {
