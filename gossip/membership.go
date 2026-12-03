@@ -79,6 +79,12 @@ type run struct {
 	cancel context.CancelFunc
 	// done is closed when Join has returned.
 	done chan struct{}
+	// halted is done once Leave has begun to stop the joined run; halt ends it. It ends the waits
+	// of SetDraining and LeaveAt.
+	halted context.Context
+	halt   context.CancelFunc
+	// sending is held while memberlist's UpdateNode runs: calls must not overlap (see send).
+	sending sync.Mutex
 
 	// The fields below are guarded by m.mu.
 
@@ -89,6 +95,9 @@ type run struct {
 	addr string
 	// joined is set when Join succeeds; from then on events publish views.
 	joined bool
+	// changes counts the changes of self by SetDraining and LeaveAt; encoded is the count when
+	// NodeMeta last encoded self, and sent the count memberlist last finished broadcasting.
+	changes, encoded, sent uint64
 }
 
 // watch is one channel returned by Watch.
@@ -136,6 +145,7 @@ func (m *Membership) Join(ctx context.Context, self core.Member) error {
 	jctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	r := &run{m: m, cancel: cancel, done: make(chan struct{}), self: rec}
+	r.halted, r.halt = context.WithCancel(context.Background())
 	m.cur = r
 	m.nodes = make(map[string]core.Member)
 	m.mu.Unlock()
@@ -156,6 +166,7 @@ func (m *Membership) Join(ctx context.Context, self core.Member) error {
 	if ok {
 		return nil
 	}
+	r.halt()
 	if list != nil {
 		if err == nil {
 			// Leave came after the member joined other members: tell them it left.
@@ -186,14 +197,26 @@ func (m *Membership) checkJoin(self, rec core.Member) error {
 	return checkSize(rec)
 }
 
-// record returns self as gossip carries it: its own copy of Meta, JoinAt and LeaveAt truncated to
-// milliseconds, and Slot -1.
+// record returns self as gossip carries it, equal to what decoding its encoding returns: its own
+// copy of Meta (nil when empty), JoinAt and LeaveAt truncated to milliseconds in UTC, and Slot -1.
 func record(self core.Member) core.Member {
 	self.Meta = maps.Clone(self.Meta)
-	self.JoinAt = self.JoinAt.Truncate(time.Millisecond)
-	self.LeaveAt = self.LeaveAt.Truncate(time.Millisecond)
+	if len(self.Meta) == 0 {
+		self.Meta = nil
+	}
+	self.JoinAt = wireTime(self.JoinAt)
+	self.LeaveAt = wireTime(self.LeaveAt)
 	self.Slot = -1
 	return self
+}
+
+// wireTime returns t as gossip carries it: truncated to milliseconds, in UTC, and the zero time
+// unchanged.
+func wireTime(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Time{}
+	}
+	return t.Truncate(time.Millisecond).UTC()
 }
 
 // start creates r's memberlist instance and joins through the seeds (GSP-200 to GSP-230).
@@ -353,9 +376,9 @@ func (m *Membership) Watch(ctx context.Context) (<-chan core.View, error) {
 // and then closes every channel Watch returned. It waits for the leave message to go out until
 // ctx's deadline, or 5s without one; when the message does not go out it logs a warning, stops
 // gossip anyway and returns nil, and the other members detect the leave as a failure. A Join
-// still joining is stopped and returns tenure.ErrClosed. Afterwards Join and Watch return
-// tenure.ErrClosed and GossipAddr returns "". Leave returns ctx.Err() when ctx is done, and nil
-// otherwise, also before Join and when called again.
+// still joining is stopped and returns tenure.ErrClosed. Afterwards Join, Watch, SetDraining and
+// LeaveAt return tenure.ErrClosed and GossipAddr returns "". Leave returns ctx.Err() when ctx is
+// done, and nil otherwise, also before Join and when called again.
 func (m *Membership) Leave(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -369,6 +392,9 @@ func (m *Membership) Leave(ctx context.Context) error {
 	r := m.cur
 	joining := r != nil && !r.joined
 	m.mu.Unlock()
+	if r != nil && !joining {
+		r.halt()
+	}
 
 	if joining {
 		// Join sees closed, stops its run and returns.
@@ -380,11 +406,7 @@ func (m *Membership) Leave(ctx context.Context) error {
 		m.mu.Lock()
 		list := r.list
 		m.mu.Unlock()
-		timeout := leaveTimeout
-		if d, ok := ctx.Deadline(); ok {
-			timeout = max(time.Until(d), time.Millisecond)
-		}
-		m.leaveList(list, timeout)
+		m.leaveList(list, timeoutOf(ctx, leaveTimeout))
 		_ = list.Shutdown()
 	}
 
@@ -401,6 +423,14 @@ func (m *Membership) Leave(ctx context.Context) error {
 		close(w.ch)
 	}
 	return nil
+}
+
+// timeoutOf returns the time left until ctx's deadline, at least 1ms, or def when ctx has none.
+func timeoutOf(ctx context.Context, def time.Duration) time.Duration {
+	if d, ok := ctx.Deadline(); ok {
+		return max(time.Until(d), time.Millisecond)
+	}
+	return def
 }
 
 // leaveList broadcasts the leave of list's member, waiting up to timeout, and logs a failure at
@@ -450,7 +480,9 @@ func (m *Membership) publish() {
 }
 
 // event applies one event of r: the node n is alive or suspect with its metadata, or, when gone,
-// dead or left. A node whose metadata does not decode, or whose ID is not valid, is left out.
+// dead or left. A node whose metadata does not decode, or whose ID is not valid, is left out. The
+// member's own node always has its latest record: an event about it may carry metadata that
+// SetDraining or LeaveAt has replaced since.
 func (m *Membership) event(r *run, n *memberlist.Node, gone bool) {
 	var (
 		mem core.Member
@@ -467,9 +499,13 @@ func (m *Membership) event(r *run, n *memberlist.Node, gone bool) {
 		m.mu.Unlock()
 		return
 	}
-	if gone || err != nil {
+	switch {
+	case n.Name == r.self.ID && !gone:
+		err = nil
+		m.nodes[n.Name] = r.self
+	case gone || err != nil:
 		delete(m.nodes, n.Name)
-	} else {
+	default:
 		m.nodes[n.Name] = mem
 	}
 	if r.joined {
@@ -494,6 +530,7 @@ func (r *run) NotifyLeave(n *memberlist.Node) { r.m.event(r, n, true) }
 func (r *run) NodeMeta(int) []byte {
 	r.m.mu.Lock()
 	defer r.m.mu.Unlock()
+	r.encoded = r.changes
 	return encodeMember(r.self)
 }
 

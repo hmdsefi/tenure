@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -23,6 +24,7 @@ import (
 
 // TestATGSP04SizeLimit checks Join's size limit: an encoded member with 10 bytes of room for a
 // later LeaveAt must fit in 512 bytes, so a Meta value of 494 bytes joins and one of 495 fails.
+// The largest member then takes a LeaveAt of 10 bytes and Draining.
 func TestATGSP04SizeLimit(t *testing.T) {
 	a := newMembership(t, testConfig())
 	big := core.Member{ID: "m0", Meta: map[string]string{"k": strings.Repeat("v", 495)}}
@@ -43,10 +45,35 @@ func TestATGSP04SizeLimit(t *testing.T) {
 	// The largest member reaches another member intact.
 	b := newMembership(t, testConfig(a.GossipAddr()))
 	mustJoin(t, b, member("m1"))
-	v := waitView(t, mustWatch(t, b), "m0 and m1", hasIDs("m0", "m1"))
+	bw := mustWatch(t, b)
+	v := waitView(t, bw, "m0 and m1", hasIDs("m0", "m1"))
 	got, _ := find(v, "m0")
 	if got.Meta["k"] != fits.Meta["k"] || !got.LeaveAt.Equal(leaveAt) {
 		t.Errorf("m0 on b: Meta value of %d bytes, LeaveAt %v; want 494 bytes and %v", len(got.Meta["k"]), got.LeaveAt, leaveAt)
+	}
+
+	// The room kept at Join takes the longest LeaveAt, whose varint has 10 bytes, and Draining,
+	// a flag bit: the member then encodes to exactly MaxMemberData bytes.
+	far := time.UnixMilli(math.MaxInt64).UTC()
+	full := fits
+	full.LeaveAt, full.Draining = far, true
+	if n := len(gossip.EncodeMember(full)); n != gossip.MaxMemberData {
+		t.Fatalf("largest member with the longest LeaveAt encodes to %d bytes, want %d", n, gossip.MaxMemberData)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), settle)
+	defer cancel()
+	if err := a.LeaveAt(ctx, far); err != nil {
+		t.Fatalf("LeaveAt(%v) = %v", far, err)
+	}
+	if err := a.SetDraining(ctx, true); err != nil {
+		t.Fatalf("SetDraining(true) = %v", err)
+	}
+	v = waitView(t, bw, "m0 draining with the longest LeaveAt", func(v core.View) bool {
+		m0, _ := find(v, "m0")
+		return m0.Draining && m0.LeaveAt.Equal(far)
+	})
+	if got, _ := find(v, "m0"); got.Meta["k"] != fits.Meta["k"] {
+		t.Errorf("m0 on b: Meta value of %d bytes after the changes, want 494", len(got.Meta["k"]))
 	}
 }
 
@@ -427,6 +454,16 @@ func TestLeaveStopsJoin(t *testing.T) {
 	if got := a.GossipAddr(); got != "" {
 		t.Errorf("GossipAddr() = %q while Join is joining, want \"\"", got)
 	}
+	// While joining, the member has not joined: no changes, and the estimate for one member.
+	if err := a.SetDraining(context.Background(), true); !errors.Is(err, gossip.ErrNotJoined) {
+		t.Errorf("SetDraining() while Join is joining = %v, want gossip.ErrNotJoined", err)
+	}
+	if err := a.LeaveAt(context.Background(), time.Now().Add(time.Hour)); !errors.Is(err, gossip.ErrNotJoined) {
+		t.Errorf("LeaveAt() while Join is joining = %v, want gossip.ErrNotJoined", err)
+	}
+	if got, want := a.Propagation(), gossip.PropagationOf(a, 1); got != want {
+		t.Errorf("Propagation() while Join is joining = %v, want %v", got, want)
+	}
 	if err := a.Leave(context.Background()); err != nil {
 		t.Fatalf("Leave() = %v", err)
 	}
@@ -514,13 +551,14 @@ type rejectAll struct{}
 
 func (rejectAll) NotifyAlive(*memberlist.Node) error { return errors.New("rejected") }
 
-// TestATGSP26DoneContexts checks that Join, Watch and Leave return a done context's error first
-// and change nothing, before Join, after it and after Leave.
+// TestATGSP26DoneContexts checks that Join, Watch, SetDraining, LeaveAt and Leave return a done
+// context's error first and change nothing, before Join, after it and after Leave.
 func TestATGSP26DoneContexts(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	expired, cancel2 := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel2()
+	leaveAt := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 	for _, done := range []context.Context{canceled, expired} {
 		want := done.Err()
 		bg := context.Background()
@@ -536,6 +574,12 @@ func TestATGSP26DoneContexts(t *testing.T) {
 		if ch, err := a.Watch(done); err != want || ch != nil {
 			t.Errorf("Watch(done) = %v, %v; want nil, %v", ch, err, want)
 		}
+		if err := a.SetDraining(done, true); err != want {
+			t.Errorf("SetDraining(done) = %v, want %v", err, want)
+		}
+		if err := a.LeaveAt(done, leaveAt); err != want {
+			t.Errorf("LeaveAt(done) = %v, want %v", err, want)
+		}
 		if err := a.Leave(done); err != want {
 			t.Errorf("Leave(done) = %v, want %v", err, want)
 		}
@@ -548,10 +592,21 @@ func TestATGSP26DoneContexts(t *testing.T) {
 		}
 
 		// After Join.
-		mustJoin(t, a, member("m0"))
+		self := member("m0")
+		self.JoinAt = time.Date(2029, 1, 1, 0, 0, 0, 0, time.UTC)
+		mustJoin(t, a, self)
 		v := latest(t, w)
 		if err := a.Join(done, member("m0")); err != want {
 			t.Errorf("joined: Join(done) = %v, want %v", err, want)
+		}
+		if err := a.SetDraining(done, true); err != want {
+			t.Errorf("joined: SetDraining(done) = %v, want %v", err, want)
+		}
+		if err := a.LeaveAt(done, leaveAt); err != want {
+			t.Errorf("joined: LeaveAt(done) = %v, want %v", err, want)
+		}
+		if err := a.LeaveAt(done, time.Unix(0, 0)); err != want {
+			t.Errorf("joined: LeaveAt(done, invalid) = %v, want %v", err, want)
 		}
 		if err := a.Leave(done); err != want {
 			t.Errorf("joined: Leave(done) = %v, want %v", err, want)
@@ -574,6 +629,12 @@ func TestATGSP26DoneContexts(t *testing.T) {
 		}
 		if _, err := a.Watch(done); err != want {
 			t.Errorf("closed: Watch(done) = %v, want %v", err, want)
+		}
+		if err := a.SetDraining(done, true); err != want {
+			t.Errorf("closed: SetDraining(done) = %v, want %v", err, want)
+		}
+		if err := a.LeaveAt(done, leaveAt); err != want {
+			t.Errorf("closed: LeaveAt(done) = %v, want %v", err, want)
 		}
 		if err := a.Leave(done); err != want {
 			t.Errorf("closed: Leave(done) = %v, want %v", err, want)
