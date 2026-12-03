@@ -29,3 +29,6 @@ func EffectiveConfig(m *Membership) *memberlist.Config {
 func Intervals(m *Membership) (retry, rejoin time.Duration) {
 	return m.cfg.RetryInterval, m.cfg.RejoinInterval
 }
+
+// PropagationOf returns Propagation's estimate for n members under m's effective configuration.
+func PropagationOf(m *Membership, n int) time.Duration { return propagation(m.conf, n) }

@@ -28,6 +28,15 @@
 // the member and closes the channels. A Membership cannot join again after Leave; create a new
 // one.
 //
+// # Draining and scheduled leave
+//
+// SetDraining and LeaveAt change the member that joined. The member's own view shows the change
+// at once, and gossip spreads it: each method returns once memberlist has sent the change to
+// other members, or when its context ends, in which case the change still spreads. Propagation
+// estimates how long a change takes to reach every member, from memberlist's retransmission
+// count and gossip interval and the number of members in the latest view. A Membership
+// implements tenure.Membership, tenure.LeaveScheduler and tenure.PropagationEstimator.
+//
 // # Member data
 //
 // Each member's data travels in memberlist's node metadata, in a compact binary encoding: a
