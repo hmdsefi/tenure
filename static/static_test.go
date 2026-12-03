@@ -21,6 +21,7 @@ import (
 var (
 	_ tenure.Membership           = (*static.Membership)(nil)
 	_ tenure.PropagationEstimator = (*static.Membership)(nil)
+	_ tenure.LeaveScheduler       = (*static.Membership)(nil)
 )
 
 // member returns a valid member with id and no slot.
@@ -158,6 +159,9 @@ func TestATMEM01Canceled(t *testing.T) {
 		if got := m.Leave(ctx); got != ctx.Err() {
 			t.Errorf("Leave(done) = %v, want %v", got, ctx.Err())
 		}
+		if got := m.LeaveAt(ctx, time.Unix(1, 0)); got != ctx.Err() {
+			t.Errorf("LeaveAt(done, t) = %v, want %v", got, ctx.Err())
+		}
 		none(t, ch)
 
 		// The handle is neither joined nor closed: it can still join, and SetDraining works.
@@ -167,6 +171,11 @@ func TestATMEM01Canceled(t *testing.T) {
 		if v := next(t, ch); !reflect.DeepEqual(ids(v), []string{"a", "b"}) {
 			t.Errorf("view %d: %v, want [a b]", v.Version, ids(v))
 		}
+		// A joined handle answers a done context with ctx.Err() too, and LeaveAt changes nothing.
+		if got := m.LeaveAt(ctx, time.Unix(1, 0)); got != ctx.Err() {
+			t.Errorf("LeaveAt(done, t) after Join = %v, want %v", got, ctx.Err())
+		}
+		none(t, ch)
 		if err := m.Leave(t.Context()); err != nil {
 			t.Fatalf("Leave() = %v, want nil", err)
 		}
@@ -765,6 +774,115 @@ func TestATMEM18Deterministic(t *testing.T) {
 		if err := v.Validate(); err != nil {
 			t.Errorf("view %d: Validate() = %v, want nil", v.Version, err)
 		}
+	}
+}
+
+// TestATMEM21LeaveAt checks static's LeaveAt: one view per change of the value, none for a
+// repeat; the value kept as given; its refusals before Join, after Leave, and of a time that is
+// not after JoinAt, with no view (AT-MEM-21; steps written from the text of issue #130).
+func TestATMEM21LeaveAt(t *testing.T) {
+	joinAt := time.Date(2026, 1, 2, 3, 4, 5, 6, time.UTC)
+	m := newGroup(t, member("a"))
+	other := m.Share()
+	ch, theirs := watch(t, m), watch(t, other)
+	next(t, ch)
+	next(t, theirs)
+
+	if err, want := m.LeaveAt(t.Context(), joinAt.Add(time.Hour)), "static: not joined"; err == nil || err.Error() != want {
+		t.Errorf("LeaveAt(t) before Join = %v, want %s", err, want)
+	}
+	none(t, ch)
+
+	self := member("b")
+	self.JoinAt = joinAt
+	if err := m.Join(t.Context(), self); err != nil {
+		t.Fatalf("Join(b) = %v, want nil", err)
+	}
+	next(t, ch)
+	next(t, theirs)
+
+	// A time with nanoseconds and a location other than UTC comes back as given, on every handle.
+	at := joinAt.Add(time.Hour + time.Nanosecond).In(time.FixedZone("x", 3600))
+	if err := m.LeaveAt(t.Context(), at); err != nil {
+		t.Fatalf("LeaveAt(%v) = %v, want nil", at, err)
+	}
+	want := self
+	want.LeaveAt = at
+	for _, c := range []<-chan core.View{ch, theirs} {
+		if v := next(t, c); v.Version != 3 || !reflect.DeepEqual(v.Members, []core.Member{member("a"), want}) {
+			t.Errorf("view %d: %+v, want version 3 with a and b leaving at %v", v.Version, v.Members, at)
+		}
+	}
+	// The same value, and the same instant in another location, make no view.
+	for _, again := range []time.Time{at, at.UTC()} {
+		if err := m.LeaveAt(t.Context(), again); err != nil {
+			t.Fatalf("LeaveAt(%v) again = %v, want nil", again, err)
+		}
+		none(t, ch)
+		none(t, theirs)
+	}
+
+	// A time not after JoinAt is refused with the exact text, matching core.ErrInvalidMember.
+	for _, bad := range []time.Time{joinAt, joinAt.Add(-time.Nanosecond)} {
+		err := m.LeaveAt(t.Context(), bad)
+		want := "static: LeaveAt " + bad.Format(time.RFC3339Nano) + " is not after JoinAt " +
+			joinAt.Format(time.RFC3339Nano)
+		if err == nil || err.Error() != want {
+			t.Errorf("LeaveAt(%v) = %v, want %s", bad, err, want)
+		}
+		if !errors.Is(err, core.ErrInvalidMember) {
+			t.Errorf("errors.Is(LeaveAt(%v), core.ErrInvalidMember) = false, want true", bad)
+		}
+		none(t, ch)
+		none(t, theirs)
+	}
+	if err, want := m.LeaveAt(t.Context(), joinAt), "static: LeaveAt 2026-01-02T03:04:05.000000006Z is not after JoinAt 2026-01-02T03:04:05.000000006Z"; err == nil || err.Error() != want {
+		t.Errorf("LeaveAt(JoinAt) = %v, want %s", err, want)
+	}
+
+	// The zero time clears the value.
+	if err := m.LeaveAt(t.Context(), time.Time{}); err != nil {
+		t.Fatalf("LeaveAt(zero) = %v, want nil", err)
+	}
+	for _, c := range []<-chan core.View{ch, theirs} {
+		if v := next(t, c); v.Version != 4 || !reflect.DeepEqual(v.Members, []core.Member{member("a"), self}) {
+			t.Errorf("view %d: %+v, want version 4 with a and b with no LeaveAt", v.Version, v.Members)
+		}
+	}
+	if err := m.LeaveAt(t.Context(), time.Time{}); err != nil {
+		t.Fatalf("LeaveAt(zero) again = %v, want nil", err)
+	}
+	none(t, ch)
+
+	// Without a JoinAt, any non-zero time is accepted.
+	if err := other.Join(t.Context(), member("c")); err != nil {
+		t.Fatalf("Join(c) = %v, want nil", err)
+	}
+	next(t, ch)
+	next(t, theirs)
+	if err := other.LeaveAt(t.Context(), time.Unix(1, 0)); err != nil {
+		t.Fatalf("LeaveAt(1970) without JoinAt = %v, want nil", err)
+	}
+	if v := next(t, ch); !find(t, v, "c").LeaveAt.Equal(time.Unix(1, 0)) {
+		t.Errorf("view %d: c.LeaveAt = %v, want %v", v.Version, find(t, v, "c").LeaveAt, time.Unix(1, 0))
+	}
+	next(t, theirs)
+
+	if err := m.Leave(t.Context()); err != nil {
+		t.Fatalf("Leave() = %v, want nil", err)
+	}
+	next(t, theirs)
+	if err := m.LeaveAt(t.Context(), joinAt.Add(time.Hour)); !errors.Is(err, tenure.ErrClosed) {
+		t.Errorf("LeaveAt(t) after Leave = %v, want %v", err, tenure.ErrClosed)
+	}
+	none(t, theirs)
+	// Leave before Join closes the handle too.
+	h := m.Share()
+	if err := h.Leave(t.Context()); err != nil {
+		t.Fatalf("Leave() before Join = %v, want nil", err)
+	}
+	if err := h.LeaveAt(t.Context(), time.Time{}); !errors.Is(err, tenure.ErrClosed) {
+		t.Errorf("LeaveAt(zero) after Leave before Join = %v, want %v", err, tenure.ErrClosed)
 	}
 }
 

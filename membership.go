@@ -47,3 +47,14 @@ type PropagationEstimator interface {
 	// member; 0 means at once.
 	Propagation() time.Duration
 }
+
+// LeaveScheduler is implemented by a Membership that can announce a planned leave. Each member
+// stops counting the leaving member once its own wall clock reaches the announced time.
+type LeaveScheduler interface {
+	// LeaveAt sets LeaveAt of the member that joined to t, or clears it when t is the zero time.
+	// It returns an error that wraps core.ErrInvalidMember when t is not after the member's
+	// JoinAt, and an error when the Membership has not joined. Setting the value it already has
+	// makes no new view. Like the methods of Membership, it returns ctx.Err() itself when ctx is
+	// done, and ErrClosed once Leave has returned nil.
+	LeaveAt(ctx context.Context, t time.Time) error
+}
