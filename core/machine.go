@@ -197,7 +197,7 @@ func (m *Machine) Step(in Input) []Action {
 	// Phase B: the slots' expiry marks, then the loss of a held slot the views keep showing vacant.
 	m.expireVacancies()
 
-	// Phase C: the assignments, if a view has changed them.
+	// Phase C: the assignments, if a view has changed them or a member's JoinAt or LeaveAt has passed.
 	m.recomputeAssignments()
 
 	// Phase D: the shards.
@@ -283,6 +283,7 @@ func (m *Machine) armTimers() {
 	m.armSessionTimers(&m.wake)
 	m.armShardTimers(&m.wake)
 	m.armSlotTimers(&m.wake)
+	m.armBoundTimer(&m.wake)
 }
 
 // NextWake returns the reading of the earliest armed timer and true, or 0 and false when no

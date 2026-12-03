@@ -188,9 +188,8 @@ func sortStrings(s []string) {
 }
 
 // TestATRTR07RouterTimers checks with testing/synctest that a slot's vacancy expiry changes the
-// table at SlotGrace after the first view that showed it vacant, and that a JoinAt bound changes
-// it with the next view, as on a member, whose machine recomputes only on a view or a vacancy
-// (AT-RTR-07).
+// table at SlotGrace after the first view that showed it vacant, and that a member's JoinAt and
+// LeaveAt change it at those instants with no new view, as a member's machine does (AT-RTR-07).
 func TestATRTR07RouterTimers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		spaces := routerSpaces()
@@ -221,34 +220,45 @@ func TestATRTR07RouterTimers(t *testing.T) {
 			t.Fatalf("at SlotGrace: vacant %v, version %d; want the slot dropped", vacant(), r.Version())
 		}
 
-		// A JoinAt bound: the table waits for the next view, then takes n3.
-		v := plainView(2, "n1", "n2", "n3")
-		v.Members[2].JoinAt = time.Now().Add(5 * time.Second)
+		// A JoinAt and a LeaveAt: the table takes n3 at its JoinAt and drops n1 at its LeaveAt,
+		// each at that instant, with no new view.
+		joinAt := time.Now().Add(5 * time.Second)
+		leaveAt := joinAt.Add(5 * time.Second)
+		v := plainView(3, "n1", "n2", "n3")
+		v.Members[0].LeaveAt = leaveAt
+		v.Members[2].JoinAt = joinAt
 		src.put(v)
 		synctest.Wait()
-		hasN3 := func() bool {
-			for _, route := range routesOf(r, "orders", 8) {
-				if route == "n3@-1" {
-					return true
+		routed := func(id string) bool {
+			for _, sp := range spaces {
+				for _, route := range routesOf(r, sp.Name, sp.Shards) {
+					if route == id+"@-1" {
+						return true
+					}
 				}
 			}
 			return false
 		}
-		if hasN3() {
-			t.Fatal("n3 routed before its JoinAt")
+		check := func(when string, n1, n3 bool, version uint64) {
+			t.Helper()
+			synctest.Wait()
+			if routed("n1") != n1 || routed("n3") != n3 || r.Version() != version {
+				t.Fatalf("%s: n1 routed %v, n3 routed %v, version %d; want %v, %v, %d",
+					when, routed("n1"), routed("n3"), r.Version(), n1, n3, version)
+			}
+			checkLikeNode(t, r, spaces, v, time.Now())
 		}
-		time.Sleep(6 * time.Second)
-		synctest.Wait()
-		if hasN3() {
-			t.Fatal("n3 routed after its JoinAt without a new view; a member's machine waits for one")
-		}
-		v.Version = 3
-		src.put(v)
-		synctest.Wait()
-		if !hasN3() {
-			t.Fatal("n3 not routed after the view that followed its JoinAt")
-		}
-		checkLikeNode(t, r, spaces, v, time.Now())
+		check("after the view", true, false, 3)
+		time.Sleep(time.Until(joinAt) - time.Nanosecond)
+		check("1ns before JoinAt", true, false, 3)
+		time.Sleep(time.Nanosecond)
+		check("at JoinAt", true, true, 4)
+		time.Sleep(time.Until(leaveAt) - time.Nanosecond)
+		check("1ns before LeaveAt", true, true, 4)
+		time.Sleep(time.Nanosecond)
+		check("at LeaveAt", false, true, 5)
+		time.Sleep(time.Hour)
+		check("an hour later", false, true, 5)
 	})
 }
 

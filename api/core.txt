@@ -156,12 +156,15 @@ type Assigner struct {
     The rules are the machine's. A view is ignored when it is not valid or its
     version is older than the applied one; a view of the same version applies.
     Eligibility is judged at the view's wall-clock time advanced by the readings
-    since the view was applied. A slot that the applied views have shown vacant
-    for Timing.SlotGrace, by the Assigner's readings, drops out of the placement
-    keys until a view shows it held. The assignment is recomputed when a view is
-    applied and when a slot's vacancy expires or ends, and at no other reading:
-    a member's JoinAt or LeaveAt that passes between two such readings takes
-    effect at the next one, as on a member.
+    since the view was applied. A slot that the applied views have shown
+    vacant for Timing.SlotGrace, by the Assigner's readings, drops out of the
+    placement keys until a view shows it held. The assignment is recomputed when
+    a view is applied, when a slot's vacancy expires or ends, and, in a view
+    without slots, at the reading at which a member's JoinAt or LeaveAt comes:
+    the view's reading plus the time from the view's wall-clock time to that
+    instant, when it is after the view's wall-clock time and less than 2^62 ns
+    after it. A reading that passes several of these recomputes once, at that
+    reading.
 
     An Assigner reads no clock and starts nothing: the caller feeds it views and
     readings, which never go backwards. It is not safe for concurrent use.
@@ -197,12 +200,13 @@ func (a *Assigner) Keys() []string
 func (a *Assigner) NextWake() (time.Duration, bool)
     NextWake returns the earliest reading at which Tick can change an
     assignment, and true, or 0 and false when no later reading can: the next
-    expiry of a slot's vacancy.
+    expiry of a slot's vacancy, or the next reading at which a member's JoinAt
+    or LeaveAt comes.
 
 func (a *Assigner) Tick(reading time.Duration) bool
     Tick moves the clock to reading and reports whether the assignment of any
-    space changed: a slot's vacancy may have expired. Tick panics if reading is
-    before an earlier reading.
+    space changed: a slot's vacancy may have expired, or a member's JoinAt or
+    LeaveAt come. Tick panics if reading is before an earlier reading.
 
 type AssignerSpace struct {
 	// Name identifies the space. It is non-empty and distinct within an Assigner.
