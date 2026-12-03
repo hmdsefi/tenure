@@ -25,8 +25,8 @@ import (
 // Lifecycle (GSP-200 to GSP-330, GSP-600, GSP-610).
 //
 // Each Join starts one memberlist instance, a run, named after the member's ID. The run is the
-// instance's Delegate and EventDelegate. memberlist calls the event callbacks under its node
-// lock, so they never call memberlist: they decode the node's metadata, update nodes, the map from
+// instance's Delegate, EventDelegate, AliveDelegate and ConflictDelegate. memberlist calls the
+// event, alive and conflict callbacks under its node lock, so they never call memberlist: they decode the node's metadata, update nodes, the map from
 // node name to member, under mu, and publish the view by draining and refilling each channel,
 // which never blocks. NodeMeta encodes the run's own record under mu. Lock order: memberlist's
 // node lock, then mu; so no method holds mu while it calls memberlist.
@@ -79,10 +79,15 @@ type run struct {
 	cancel context.CancelFunc
 	// done is closed when Join has returned.
 	done chan struct{}
-	// halted is done once Leave has begun to stop the joined run; halt ends it. It ends the waits
-	// of SetDraining and LeaveAt.
+	// halted is done once Leave has begun to stop the joined run; halt ends it. It ends the
+	// rejoin loop and the waits of SetDraining and LeaveAt.
 	halted context.Context
 	halt   context.CancelFunc
+	// seeds are the Seeds that are not the member's own address, set by start before Join
+	// succeeds.
+	seeds []string
+	// rejoins counts the rejoin loop, which Leave waits for.
+	rejoins sync.WaitGroup
 	// sending is held while memberlist's UpdateNode runs: calls must not overlap (see send).
 	sending sync.Mutex
 
@@ -158,6 +163,10 @@ func (m *Membership) Join(ctx context.Context, self core.Member) error {
 	if ok {
 		r.joined = true
 		m.publish()
+		if every := m.cfg.RejoinInterval; every > 0 && len(r.seeds) > 0 {
+			r.rejoins.Add(1)
+			go r.rejoin(r.list, every)
+		}
 	} else {
 		m.cur, m.nodes = nil, nil
 	}
@@ -225,8 +234,8 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 	c.Name = r.self.ID
 	c.Delegate = r
 	c.Events = r
-	c.Alive = nil
-	c.Conflict = nil
+	c.Alive = r
+	c.Conflict = r
 	list, err := memberlist.Create(&c)
 	if err != nil {
 		return fmt.Errorf("gossip: join: %w", err)
@@ -238,6 +247,7 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 	m.mu.Unlock()
 
 	seeds, hadOwn := otherSeeds(m.cfg.Seeds, c.BindAddr, c.BindPort, list.LocalNode())
+	r.seeds = seeds
 	if len(seeds) == 0 {
 		return nil
 	}
@@ -300,6 +310,31 @@ func joinOnce(ctx context.Context, list *memberlist.Memberlist, seeds []string) 
 		return r.n, r.err
 	case <-ctx.Done():
 		return 0, ctx.Err()
+	}
+}
+
+// rejoin calls memberlist's Join through the seeds every interval until Leave halts the run, and
+// logs each result at debug (GSP-240). Joining members of the cluster again costs one push/pull
+// exchange each; joining members of a cluster that formed separately merges the two.
+func (r *run) rejoin(list *memberlist.Memberlist, every time.Duration) {
+	defer r.rejoins.Done()
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-r.halted.Done():
+			return
+		case <-t.C:
+		}
+		n, err := joinOnce(r.halted, list, r.seeds)
+		switch {
+		case r.halted.Err() != nil:
+			return
+		case err != nil:
+			r.m.log.Debug("gossip: rejoin failed", "err", err)
+		default:
+			r.m.log.Debug("gossip: rejoined", "contacted", n)
+		}
 	}
 }
 
@@ -394,6 +429,7 @@ func (m *Membership) Leave(ctx context.Context) error {
 	m.mu.Unlock()
 	if r != nil && !joining {
 		r.halt()
+		r.rejoins.Wait()
 	}
 
 	if joining {
@@ -515,6 +551,36 @@ func (m *Membership) event(r *run, n *memberlist.Node, gone bool) {
 	if err != nil {
 		m.log.Debug("gossip: node left out of the views", "node", n.Name, "err", err)
 	}
+}
+
+// NotifyAlive rejects a node whose metadata does not decode, or whose ID is not a valid member
+// ID: memberlist then never counts it as a peer (GSP-410). A member of the current views is the
+// exception: memberlist takes its new metadata, and the update event drops it from the views
+// until its data decodes again. Rejecting it would keep it in the views with data it no longer
+// has. memberlist calls NotifyAlive under its node lock.
+func (r *run) NotifyAlive(n *memberlist.Node) error {
+	mem, err := decodeMember(n.Name, n.Meta)
+	if err == nil {
+		err = mem.Validate()
+	}
+	if err == nil {
+		return nil
+	}
+	m := r.m
+	m.mu.Lock()
+	_, listed := m.nodes[n.Name]
+	listed = listed && m.cur == r
+	m.mu.Unlock()
+	if listed {
+		return nil
+	}
+	return err
+}
+
+// NotifyConflict logs a node that claims the name of a known node from another address; memberlist
+// ignores it, so no view changes (GSP-430).
+func (r *run) NotifyConflict(existing, other *memberlist.Node) {
+	r.m.log.Error("gossip: name conflict", "name", existing.Name, "existing", existing.Address(), "other", other.Address())
 }
 
 // NotifyJoin is memberlist's event of a node that joined.

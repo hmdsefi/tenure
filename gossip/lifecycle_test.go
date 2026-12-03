@@ -188,8 +188,8 @@ func (p *slowProxy) waitDone(t *testing.T) {
 
 // TestViewVersions checks when a view gets a new Version: on each change of a member's data
 // (Meta, Draining, Addr), and not when its metadata changes without a change of data (a trailing
-// byte a later version may add). A member whose data does not decode leaves the view until it
-// does again. The other member is a bare memberlist node, so its metadata can change.
+// byte a later version may add). A member whose data does not decode, or is not a valid member,
+// leaves the view until it is again. The other member is a bare memberlist node, so its metadata can change.
 func TestViewVersions(t *testing.T) {
 	a := newMembership(t, testConfig())
 	mustJoin(t, a, member("m0"))
@@ -228,8 +228,22 @@ func TestViewVersions(t *testing.T) {
 		got, _ := find(v, "m1")
 		return got.Addr == "10.0.0.9:7000"
 	})
+	// Data that does not decode: m1 leaves the views, though memberlist still counts it as alive.
+	// Further data that is no member, here a LeaveAt not after JoinAt, makes no view. m1 comes
+	// back with the data it had before.
+	before := gossip.EncodeMember(m1)
 	next("m1 out with data that does not decode", []byte{0}, hasIDs("m0"))
-	next("m1 back", gossip.EncodeMember(m1), hasIDs("m0", "m1"))
+	if peers := gossip.Peers(a); !slices.Equal(peers, []string{"m0", "m1"}) {
+		t.Errorf("a's memberlist counts %v as peers, want m0 and m1", peers)
+	}
+	invalid := m1
+	invalid.JoinAt = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	invalid.LeaveAt = invalid.JoinAt
+	raw.set(t, gossip.EncodeMember(invalid))
+	next("m1 back", before, hasIDs("m0", "m1"))
+	// A member whose data decodes but fails validation leaves the views as well.
+	next("m1 out with invalid data", gossip.EncodeMember(invalid), hasIDs("m0"))
+	next("m1 back again", before, hasIDs("m0", "m1"))
 }
 
 // rawNode is a bare memberlist node whose metadata a test sets.
@@ -285,7 +299,7 @@ func (n *rawNode) LocalState(bool) []byte          { return nil }
 func (n *rawNode) MergeRemoteState([]byte, bool)   {}
 
 // TestInvalidNodeLeftOut checks that a node whose ID is not a valid member ID is left out of the
-// views, with a debug record, though its metadata decodes.
+// views, though its metadata decodes: memberlist rejects it and records why.
 func TestInvalidNodeLeftOut(t *testing.T) {
 	rec := newRecorder(slog.LevelDebug)
 	cfg := testConfig()
@@ -296,7 +310,7 @@ func TestInvalidNodeLeftOut(t *testing.T) {
 	newRawNode(t, "a/b", a.GossipAddr(), gossip.EncodeMember(member("m1")))
 	deadline := time.Now().Add(settle)
 	for !slices.ContainsFunc(rec.lines(), func(l string) bool {
-		return strings.HasPrefix(l, "DEBUG gossip: node left out of the views component=gossip node=a/b err=")
+		return strings.HasPrefix(l, "WARN ignoring alive message for 'a/b': core: invalid member: ")
 	}) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no record of a/b left out within %v; records %q", settle, rec.lines())
