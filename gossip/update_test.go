@@ -4,9 +4,11 @@
 package gossip_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -157,6 +159,31 @@ func TestATGSP12Draining(t *testing.T) {
 	}
 	waitView(t, dw, "m0 draining on d", isDraining(true))
 
+	// The value it already has sends nothing, so there is no broadcast to wait for.
+	again, cancelAgain := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelAgain()
+	if err := c.SetDraining(again, true); err != nil {
+		t.Errorf("repeated SetDraining(true) on c = %v, want nil at once", err)
+	}
+
+	// Leave ends a wait for the broadcast with tenure.ErrClosed.
+	waiting := make(chan error, 1)
+	go func() { waiting <- c.SetDraining(ctx, false) }()
+	time.Sleep(100 * time.Millisecond)
+	leaveCtx, cancelLeave := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancelLeave()
+	if err := c.Leave(leaveCtx); err != nil {
+		t.Fatalf("c.Leave() = %v", err)
+	}
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, tenure.ErrClosed) {
+			t.Errorf("SetDraining(false) waiting when Leave came = %v, want tenure.ErrClosed", err)
+		}
+	case <-time.After(settle):
+		t.Fatal("SetDraining(false) still waiting after Leave returned")
+	}
+
 	// After Leave.
 	if err := a.Leave(ctx); err != nil {
 		t.Fatalf("Leave() = %v", err)
@@ -251,6 +278,13 @@ func TestATGSP13ScheduledLeave(t *testing.T) {
 	}
 	waitView(t, dw, "m0's LeaveAt on d", leaveAt("m0", want))
 
+	// The value it already has sends nothing, so there is no broadcast to wait for.
+	again, cancelAgain := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelAgain()
+	if err := c.LeaveAt(again, want.Add(time.Microsecond)); err != nil {
+		t.Errorf("repeated LeaveAt() on c = %v, want nil at once", err)
+	}
+
 	// After Leave.
 	if err := a.Leave(ctx); err != nil {
 		t.Fatalf("Leave() = %v", err)
@@ -310,4 +344,76 @@ func TestATGSP20Propagation(t *testing.T) {
 	if got := a.Propagation(); got != 600*time.Millisecond {
 		t.Errorf("tuned Propagation() after Leave = %v, want 600ms", got)
 	}
+}
+
+// TestConcurrentChanges checks that concurrent SetDraining and LeaveAt calls leave memberlist
+// gossiping the member's latest record, so every member ends with the data the member's own view
+// shows.
+func TestConcurrentChanges(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), settle)
+	defer cancel()
+	a := newMembership(t, testConfig())
+	mustJoin(t, a, member("m0"))
+	b := newMembership(t, testConfig(a.GossipAddr()))
+	mustJoin(t, b, member("m1"))
+	aw, bw := mustWatch(t, a), mustWatch(t, b)
+	waitView(t, aw, "m0 and m1 on a", hasIDs("m0", "m1"))
+	waitView(t, bw, "m0 and m1 on b", hasIDs("m0", "m1"))
+
+	base := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 40 {
+				var err error
+				if g%2 == 0 {
+					err = a.LeaveAt(ctx, base.Add(time.Duration(g*1000+i)*time.Millisecond))
+				} else {
+					err = a.SetDraining(ctx, i%2 == 0)
+				}
+				if err != nil {
+					t.Errorf("goroutine %d, change %d: %v", g, i, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+
+	gossiped, record := gossip.SelfData(a)
+	if !bytes.Equal(gossiped, record) {
+		t.Errorf("memberlist gossips m0 as %x, want its latest record %x", gossiped, record)
+	}
+	want, err := gossip.DecodeMember("m0", record)
+	if err != nil {
+		t.Fatalf("decoding m0's record: %v", err)
+	}
+	if got := m0Of(t, aw); got.Draining != want.Draining || !got.LeaveAt.Equal(want.LeaveAt) {
+		t.Errorf("a's view lists m0 with Draining %v and LeaveAt %v, want %v and %v", got.Draining, got.LeaveAt, want.Draining, want.LeaveAt)
+	}
+	waitView(t, bw, "m0's latest record on b", func(v core.View) bool {
+		m0, _ := find(v, "m0")
+		return m0.Draining == want.Draining && m0.LeaveAt.Equal(want.LeaveAt)
+	})
+
+	// A change whose ctx ends while it waits behind another member's broadcast still goes out.
+	c, dw := quietPair(t)
+	first, cancelFirst := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancelFirst()
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- c.SetDraining(first, true) }()
+	time.Sleep(50 * time.Millisecond)
+	second, cancelSecond := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancelSecond()
+	at := base.Add(time.Hour)
+	if err := c.LeaveAt(second, at); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("LeaveAt() behind SetDraining = %v, want context.DeadlineExceeded", err)
+	}
+	if err := <-firstDone; !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("SetDraining(true) = %v, want context.DeadlineExceeded", err)
+	}
+	waitView(t, dw, "m0 draining with its LeaveAt on d", func(v core.View) bool {
+		m0, _ := find(v, "m0")
+		return m0.Draining && m0.LeaveAt.Equal(at)
+	})
 }

@@ -5,6 +5,7 @@ package gossip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -19,7 +20,7 @@ import (
 //
 // SetDraining and LeaveAt change the run's own record and the local view under mu, then call
 // memberlist's UpdateNode without mu: UpdateNode asks NodeMeta for the new encoding and fires
-// the member's own update event, both of which take mu.
+// the member's own update event, both of which take mu. UpdateNode calls never overlap: see send.
 
 var (
 	_ tenure.Membership           = (*Membership)(nil)
@@ -103,24 +104,28 @@ func (m *Membership) change(ctx context.Context, edit func(self *core.Member) (c
 		return err
 	}
 	r.self = self
+	r.changes++
+	seq := r.changes
 	m.nodes[self.ID] = self
 	m.publish()
-	list := r.list
 	m.mu.Unlock()
-	return m.update(ctx, r, list)
+	return m.update(ctx, r, seq)
 }
 
-// update has memberlist gossip the run's new record and waits until memberlist has sent it, ctx
-// ends or Leave stops the run. memberlist's wait cannot be interrupted: it runs on its own,
-// bounded by ctx's deadline or updateTimeout, and its broadcast stays queued when it ends.
-func (m *Membership) update(ctx context.Context, r *run, list *memberlist.Memberlist) error {
+// update has memberlist gossip the run's record with change seq and waits until memberlist has
+// sent it, ctx ends or Leave stops the run. memberlist's wait cannot be interrupted: it runs on
+// its own, bounded by ctx's deadline or updateTimeout, and its broadcast stays queued when it
+// ends.
+func (m *Membership) update(ctx context.Context, r *run, seq uint64) error {
 	done := make(chan error, 1)
-	timeout := timeoutOf(ctx, updateTimeout)
-	go func() { done <- list.UpdateNode(timeout) }()
+	go func() { done <- r.send(ctx, seq) }()
 	select {
 	case err := <-done:
-		if err == nil {
-			return nil
+		switch {
+		case err == nil, errors.Is(err, tenure.ErrClosed):
+			return err
+		case ctx.Err() != nil:
+			return ctx.Err()
 		}
 		if _, ok := ctx.Deadline(); ok {
 			// memberlist's wait ended at ctx's deadline, maybe just before ctx itself.
@@ -133,6 +138,38 @@ func (m *Membership) update(ctx context.Context, r *run, list *memberlist.Member
 	case <-r.halted.Done():
 		return tenure.ErrClosed
 	}
+}
+
+// send has memberlist broadcast the run's record, unless a broadcast that memberlist finished
+// already carried change seq or a later one. One send runs at a time: memberlist's UpdateNode
+// reads the own node's state without its lock, and of two overlapping calls, one that takes its
+// incarnation number after the other but its metadata before makes memberlist gossip an older
+// record, while one whose alive message comes second with the lower incarnation is dropped and
+// waits for its whole timeout. When ctx has ended, the broadcast is queued without a wait.
+func (r *run) send(ctx context.Context, seq uint64) error {
+	r.sending.Lock()
+	defer r.sending.Unlock()
+	m := r.m
+	m.mu.Lock()
+	sent, list := r.sent, r.list
+	m.mu.Unlock()
+	switch {
+	case sent >= seq:
+		return nil
+	case r.halted.Err() != nil:
+		return tenure.ErrClosed
+	}
+	timeout := time.Millisecond
+	if ctx.Err() == nil {
+		timeout = timeoutOf(ctx, updateTimeout)
+	}
+	if err := list.UpdateNode(timeout); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	r.sent = max(r.sent, r.encoded)
+	m.mu.Unlock()
+	return nil
 }
 
 // Propagation returns how long a change of one member takes to reach every member, as memberlist
