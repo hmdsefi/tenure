@@ -60,12 +60,20 @@ func TestATGSP21Logging(t *testing.T) {
 		t.Errorf("records at warn and above: %q, want only d", got)
 	}
 
-	// A nil Logger discards the lines.
+	// A nil Logger discards the lines: they reach neither slog's default logger nor the log
+	// package's.
+	def := newRecorder(slog.LevelDebug)
+	old := slog.Default()
+	slog.SetDefault(slog.New(def))
 	m, err = gossip.Members(gossip.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	gossip.EffectiveConfig(m).Logger.Printf("[ERR] memberlist: discarded")
+	slog.SetDefault(old)
+	if got := def.lines(); len(got) != 0 {
+		t.Errorf("with a nil Logger, the default logger got %q, want nothing", got)
+	}
 
 	t.Run("standard error", func(t *testing.T) {
 		// With a nil Logger, nothing reaches standard error while members join, gossip and

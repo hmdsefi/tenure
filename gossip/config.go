@@ -60,7 +60,8 @@ type Config struct {
 
 	// AdvertiseAddr is the ip:port other members use to reach this member, for example the
 	// address of a NAT. "" lets memberlist choose: the bound address, or a private address of the
-	// host when gossip listens on every address.
+	// host when gossip listens on every address. When BindAddr's port is 0, memberlist
+	// advertises the port it picks instead of this one.
 	AdvertiseAddr string
 
 	// Seeds are the host or host:port addresses of members to join through. A seed without a

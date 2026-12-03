@@ -247,7 +247,7 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 			if last == nil {
 				return fmt.Errorf("gossip: join: no seed reachable: %w", ctx.Err())
 			}
-			return fmt.Errorf("gossip: join: no seed reachable: %w; last error: %v", ctx.Err(), last)
+			return fmt.Errorf("gossip: join: no seed reachable: %w; last error: %s", ctx.Err(), errText(last))
 		}
 		last = err
 		if hadOwn {
@@ -261,6 +261,20 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 			t.Stop()
 		}
 	}
+}
+
+// errText returns the text of err on one line. memberlist's Join returns a multierror, whose text
+// lists one error per line after a count; errText joins those errors with "; " instead.
+func errText(err error) string {
+	var me interface{ WrappedErrors() []error }
+	if !errors.As(err, &me) || len(me.WrappedErrors()) == 0 {
+		return err.Error()
+	}
+	texts := make([]string, len(me.WrappedErrors()))
+	for i, e := range me.WrappedErrors() {
+		texts[i] = e.Error()
+	}
+	return strings.Join(texts, "; ")
 }
 
 // joinOnce calls list.Join(seeds) and returns its result, or ctx.Err() when ctx ends first. A
