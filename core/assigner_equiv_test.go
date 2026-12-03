@@ -579,6 +579,11 @@ func runEquiv(timing Timing, steps []equivStep, reach *equivReach) (int, error) 
 		if s.tick && changed && (!armed || s.now < wake) {
 			return k, fmt.Errorf("Tick(%v) changed an assignment, but NextWake() was %v, %v before it", s.now, wake, armed)
 		}
+		// A wake at or before the reading would make a caller tick again at once: every
+		// boundary reading and expiry the step reached is spent.
+		if next, ok := a.NextWake(); ok && next <= s.now {
+			return k, fmt.Errorf("after the step at %v, NextWake() = %v, which has passed", s.now, next)
+		}
 
 		if reach != nil {
 			reach.count(a, s, changed, before, priorSlots, priorVersion, timing.SlotGrace)

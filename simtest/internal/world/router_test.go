@@ -8,6 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hmdsefi/faultline"
+	"github.com/hmdsefi/faultline/kernel"
+
 	"github.com/hmdsefi/tenure/core"
 )
 
@@ -139,6 +142,41 @@ func TestRouterTableTick(t *testing.T) {
 			t.Errorf("lookup(book/%d) after the vacancy expired = %q, want m1", shard, got)
 		}
 	}
+}
+
+// TestRouterTicksAtNextWake checks that a router ticks its Assigner at each NextWake and arms
+// the next one after every view and every tick: a member's JoinAt and LeaveAt change the table
+// at those instants with no new view, each a new snapshot, and nothing is armed after the last.
+func TestRouterTicksAtNextWake(t *testing.T) {
+	runWorld(t, fullTrace(time.Minute), Scenario{Members: 1}, func(fw *faultline.World, w *World) {
+		t := fw.T()
+		fw.RunFor(time.Second)
+		r := &router{w: w, name: "rb", table: newRouterTable(routerSpaces, core.DefaultTiming)}
+		at := r.now()
+		r.deliver(core.View{Version: 1, Members: []core.Member{
+			{ID: "m1", Slot: -1, LeaveAt: kernel.Epoch.Add(at + 10*time.Second)},
+			{ID: "m2", Slot: -1},
+			{ID: "m3", Slot: -1, JoinAt: kernel.Epoch.Add(at + 5*time.Second)},
+		}})
+		check := func(when string, snapshot uint64, keys ...string) {
+			t.Helper()
+			if got := r.table.assigner.Keys(); !slices.Equal(got, keys) || r.table.version != snapshot {
+				t.Fatalf("%s: keys %v, snapshot %d; want %v, %d", when, got, r.table.version, keys, snapshot)
+			}
+		}
+		check("after the view", 1, "m1", "m2")
+		fw.RunFor(5*time.Second - 1)
+		check("1ns before JoinAt", 1, "m1", "m2")
+		fw.RunFor(1)
+		check("at JoinAt", 2, "m1", "m2", "m3")
+		fw.RunFor(5*time.Second - 1)
+		check("1ns before LeaveAt", 2, "m1", "m2", "m3")
+		fw.RunFor(1)
+		check("at LeaveAt", 3, "m2", "m3")
+		if r.wake != 0 {
+			t.Errorf("a tick is armed after the last bound")
+		}
+	})
 }
 
 // fakeMembers answers requests from a table of answers by member, and counts the fallback's
