@@ -19,13 +19,8 @@ import (
 // (AT-RTR-01). The machine's holder and member ID never appear in a view, and the machine is
 // never renewed, so its session stays opening: it never claims a slot and wants no shard. Both
 // get the same views, readings and wall-clock times, and every space's assignment is compared
-// after every step.
-//
-// The machine also recomputes at its view's boundary readings, the readings of its members'
-// JoinAt and LeaveAt (MCH-350), and the Assigner does not: a bound that passes between two of its
-// recomputes takes effect at the next. A router that wants the machine's assignment there applies
-// its view again at a reading that passes a bound, which recomputes at the same wall-clock time,
-// and runEquiv does that.
+// after every step. Both recompute at the boundary readings of their view, the readings of its
+// members' JoinAt and LeaveAt (MCH-350), so they agree at every reading without help.
 //
 // equivSequences (equiv_short_test.go, equiv_long_test.go) sets how many sequences run: 2000
 // in a plain go test, more under -tags long.
@@ -514,7 +509,7 @@ type equivReach struct {
 	exactExpiry, oneBefore, tickChanged, viewChanged       int
 	expiredEnded, toNoSlots, fromNoSlots, boundExcluded    int
 	ignoredOlder, ignoredInvalid, sameVersion, staleHolder int
-	boundAtInstant, boundPassed                            int
+	boundAtInstant, boundPassed, boundExact                int
 }
 
 // runEquiv feeds steps to an Assigner and to a slotless machine with timing, and compares their
@@ -542,17 +537,14 @@ func runEquiv(timing Timing, steps []equivStep, reach *equivReach) (int, error) 
 				return k, &equivGenError{fmt.Errorf("generator: %s, but Validate() = %v", s.note, s.view.Validate())}
 			}
 		}
-		if boundPassed(a, s.now) {
-			a.ApplyView(a.view, s.now, a.wall.Add(s.now-a.appliedAt))
-			for i, sp := range equivSpaces {
-				prev[i] = a.Assignment(sp.Name)
-			}
-			if reach != nil {
-				reach.boundPassed++
-			}
-		}
 		wake, armed := a.NextWake()
 		before := slices.Clone(a.vacancy)
+		if reach != nil && a.next < len(a.bounds) && a.bounds[a.next] <= s.now {
+			reach.boundPassed++
+			if a.bounds[a.next] == s.now {
+				reach.boundExact++
+			}
+		}
 		priorSlots, priorVersion := a.view.Slots, a.view.Version
 
 		var changed bool
@@ -587,33 +579,17 @@ func runEquiv(timing Timing, steps []equivStep, reach *equivReach) (int, error) 
 		if s.tick && changed && (!armed || s.now < wake) {
 			return k, fmt.Errorf("Tick(%v) changed an assignment, but NextWake() was %v, %v before it", s.now, wake, armed)
 		}
+		// A wake at or before the reading would make a caller tick again at once: every
+		// boundary reading and expiry the step reached is spent.
+		if next, ok := a.NextWake(); ok && next <= s.now {
+			return k, fmt.Errorf("after the step at %v, NextWake() = %v, which has passed", s.now, next)
+		}
 
 		if reach != nil {
 			reach.count(a, s, changed, before, priorSlots, priorVersion, timing.SlotGrace)
 		}
 	}
 	return -1, nil
-}
-
-// boundPassed reports whether a boundary reading of a's applied view lies after a's latest
-// reading and at or before now: a reading A + b.Sub(W) for a member's JoinAt or LeaveAt b with
-// 0 < b.Sub(W) < 2^62 ns, in a view without slots, where the machine recomputes (MCH-320, MCH-350).
-// The machine has recomputed at every earlier one, so these are the ones it has not.
-func boundPassed(a *Assigner, now time.Duration) bool {
-	if a.view.Slots != 0 {
-		return false
-	}
-	for _, m := range a.view.Members {
-		for _, b := range []time.Time{m.JoinAt, m.LeaveAt} {
-			if b.IsZero() {
-				continue
-			}
-			if d := b.Sub(a.wall); d > 0 && d < 1<<62 && a.now < a.appliedAt+d && a.appliedAt+d <= now {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // count records what step s reached: a's vacancies before it were before, and its applied
@@ -743,6 +719,7 @@ func TestATRTR01AssignerEquivMachine(t *testing.T) {
 		{"member left out by a bound", reach.boundExcluded},
 		{"view applied at a member's JoinAt or LeaveAt", reach.boundAtInstant},
 		{"reading past a boundary reading", reach.boundPassed},
+		{"reading at a boundary reading", reach.boundExact},
 		{"older view", reach.ignoredOlder},
 		{"invalid view", reach.ignoredInvalid},
 		{"same-version view", reach.sameVersion},
