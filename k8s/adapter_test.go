@@ -75,6 +75,7 @@ var adapterCalls = []struct {
 	{"SetSlots", func(ctx context.Context, a *Adapter) error { return a.SetSlots(ctx, 3) }},
 	{"Join", func(ctx context.Context, a *Adapter) error { return a.Join(ctx, core.Member{ID: "pod-0", Slot: -1}) }},
 	{"SetDraining", func(ctx context.Context, a *Adapter) error { return a.SetDraining(ctx, true) }},
+	{"LeaveAt", func(ctx context.Context, a *Adapter) error { return a.LeaveAt(ctx, time.Unix(1, 0)) }},
 	{"Leave", func(ctx context.Context, a *Adapter) error { return a.Leave(ctx) }},
 	{"Watch", func(ctx context.Context, a *Adapter) error {
 		ch, err := a.Watch(ctx)
@@ -96,7 +97,7 @@ func TestATK8S01ConfigErrors(t *testing.T) {
 		want := make([]string, 0, typ.NumMethod())
 		errType := reflect.TypeFor[error]()
 		// The methods that return no error, named so that a new one needs a row or a place here.
-		noError := []string{"Stale"}
+		noError := []string{"Propagation", "Stale"}
 		for m := range typ.Methods() {
 			n := m.Type.NumOut()
 			returnsErr := n > 0 && m.Type.Out(n-1) == errType

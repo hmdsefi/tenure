@@ -1094,18 +1094,7 @@ func TestATK8S29SetDrainingAndLeave(t *testing.T) {
 		w.waitFor(3*time.Second, "pod-0 and pod-1", listing("pod-0", "pod-1"))
 	}
 
-	// writes returns the requests on pod-0's Lease that a sent since from, but for heartbeats:
-	// updates whose renewTime is from or later.
-	writes := func(from time.Time) []request {
-		from = from.Truncate(time.Microsecond)
-		return recA.filter(func(r request) bool {
-			if r.name != name || r.start.Before(from) {
-				return false
-			}
-			l := r.lease()
-			return r.verb != verbUpdate || l == nil || l.Spec.RenewTime == nil || l.Spec.RenewTime.Before(&metav1.MicroTime{Time: from})
-		})
-	}
+	writes := func(from time.Time) []request { return recordWrites(recA, name, from) }
 	for _, d := range []bool{true, false} {
 		from := time.Now()
 		if err := a.SetDraining(ctx, d); err != nil {
@@ -1159,6 +1148,102 @@ func TestATK8S29SetDrainingAndLeave(t *testing.T) {
 	}
 	if got := recA.requests(); len(got) != 0 {
 		t.Errorf("requests after Leave %v, want none", requestStrings(got))
+	}
+	wb.quiet(time.Second)
+}
+
+// recordWrites returns the requests on member Lease name that rec saw since from, but for
+// heartbeats: updates whose renewTime is from or later.
+func recordWrites(rec *recorder, name string, from time.Time) []request {
+	from = from.Truncate(time.Microsecond)
+	return rec.filter(func(r request) bool {
+		if r.name != name || r.start.Before(from) {
+			return false
+		}
+		l := r.lease()
+		return r.verb != verbUpdate || l == nil || l.Spec.RenewTime == nil || l.Spec.RenewTime.Before(&metav1.MicroTime{Time: from})
+	})
+}
+
+// TestATK8S36LeaveAt checks LeaveAt on a cluster: a's LeaveAt reaches the tenure.member record
+// of its Lease and the next view of a and b; the same instant again sends nothing; the zero time
+// removes it; and a LeaveAt not after the member's JoinAt is refused, wrapping
+// core.ErrInvalidMember, with no request. The acceptance test's steps were written from the
+// issue's text: the original text is unavailable.
+func TestATK8S36LeaveAt(t *testing.T) {
+	c := newCluster(t)
+	g := group()
+	ctx := t.Context()
+	a, recA := c.adapter(t, g)
+	b, _ := c.adapter(t, g)
+	name := memberName(g, "pod-0")
+	mustJoin(t, a, member("pod-0"))
+	mustJoin(t, b, member("pod-1"))
+	wa := watchView(t, ctx, a, "a")
+	wb := watchView(t, ctx, b, "b")
+	for _, w := range []*viewer{wa, wb} {
+		w.waitFor(3*time.Second, "pod-0 and pod-1", listing("pod-0", "pod-1"))
+	}
+
+	at := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	for _, set := range []struct {
+		t    time.Time
+		json string
+	}{{at, `"leaveAt":"2026-11-02T12:00:00Z"`}, {time.Time{}, `"leaveAt"`}} {
+		from := time.Now()
+		if err := a.LeaveAt(ctx, set.t); err != nil {
+			t.Fatalf("LeaveAt(%v): %v", set.t, err)
+		}
+		want := member("pod-0")
+		want.LeaveAt = set.t
+		got := recordWrites(recA, name, from)
+		if len(got) == 0 || got[len(got)-1].verb != verbUpdate || got[len(got)-1].status != 200 ||
+			got[len(got)-1].lease().Annotations[annotationMember] != encodeMember(want) {
+			t.Errorf("LeaveAt(%v): requests %v, want an UPDATE of the record", set.t, requestStrings(got))
+		}
+		l, err := c.leases().Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get %s: %v", name, err)
+		}
+		if record := l.Annotations[annotationMember]; strings.Contains(record, set.json) != !set.t.IsZero() {
+			t.Errorf("LeaveAt(%v): tenure.member %s, want it %s %s", set.t, record,
+				map[bool]string{true: "with", false: "without"}[!set.t.IsZero()], set.json)
+		}
+		for _, w := range []*viewer{wa, wb} {
+			v := w.waitFor(3*time.Second, fmt.Sprintf("pod-0 leaving at %v", set.t), func(v core.View) bool {
+				return listing("pod-0", "pod-1")(v) && v.Members[0].LeaveAt.Equal(set.t)
+			})
+			if !sameMember(v.Members[0], want) {
+				t.Errorf("view on %s: %+v, want %+v", w.name, v.Members[0], want)
+			}
+		}
+		// The same instant again, in another location: no request, no view.
+		from = time.Now()
+		if err := a.LeaveAt(ctx, set.t.In(time.FixedZone("UTC+2", 2*60*60))); err != nil {
+			t.Fatalf("LeaveAt(%v) again: %v", set.t, err)
+		}
+		if got := recordWrites(recA, name, from); len(got) != 0 {
+			t.Errorf("LeaveAt(%v) again sent %v, want nothing", set.t, requestStrings(got))
+		}
+		wa.quiet(T.RetryPeriod)
+		wb.quiet(time.Second)
+	}
+
+	// A member that joined with a JoinAt: a LeaveAt not after it is refused with no request.
+	o, recO := c.adapter(t, g)
+	m := member("pod-2")
+	m.JoinAt = at
+	mustJoin(t, o, m)
+	wb.waitFor(3*time.Second, "pod-0, pod-1 and pod-2", listing("pod-0", "pod-1", "pod-2"))
+	from := time.Now()
+	const want = `k8s: LeaveAt: core: invalid member "pod-2": LeaveAt is not after JoinAt`
+	for _, leave := range []time.Time{at, at.Add(-time.Hour)} {
+		if err := o.LeaveAt(ctx, leave); err == nil || err.Error() != want || !errors.Is(err, core.ErrInvalidMember) {
+			t.Errorf("LeaveAt(%v) after JoinAt %v = %v, want %s matching core.ErrInvalidMember", leave, at, err, want)
+		}
+	}
+	if got := recordWrites(recO, memberName(g, "pod-2"), from); len(got) != 0 {
+		t.Errorf("refused LeaveAt sent %v, want nothing", requestStrings(got))
 	}
 	wb.quiet(time.Second)
 }

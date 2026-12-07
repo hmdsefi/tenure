@@ -27,9 +27,11 @@ import (
 )
 
 // settle is the membershiptest fixture's Settle: a change reaches another Adapter's views through
-// its informer's watch, within milliseconds on kind; a RetryPeriod of T leaves room for a loaded
-// runner. Settle 0 fails Watch/Coalesce, whose changes land after the Settle it waits.
-var settle = T.RetryPeriod
+// its informer's watch, within milliseconds on kind. It is the Propagation of an Adapter with
+// timing T and the default watch latency, which Propagation/Estimate checks against Settle, and
+// leaves room for a loaded runner. Settle 0 fails Watch/Coalesce, whose changes land after the
+// Settle it waits.
+var settle = T.RetryPeriod + defaultWatchLatency
 
 // newClientFunc returns a new recorded client of the test's cluster.
 type newClientFunc func(t *testing.T) (kubernetes.Interface, *recorder)
