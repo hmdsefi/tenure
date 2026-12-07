@@ -23,7 +23,8 @@ const DefaultReplicaPoints = 100
 //
 // A Ring is immutable and safe for concurrent use. Its lookups equal those of Ringpop's ring
 // built from the same addresses and replica-point count on a 64-bit platform, on every
-// platform. The zero Ring is an empty ring with DefaultReplicaPoints replica points.
+// platform, for every n Ringpop accepts; for a negative n, where Ringpop's ring panics, a Ring
+// returns nil. The zero Ring is an empty ring with DefaultReplicaPoints replica points.
 type Ring struct {
 	replicaPoints int
 	members       []core.Member // one per distinct Addr, sorted by Addr
