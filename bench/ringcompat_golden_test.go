@@ -192,3 +192,54 @@ func TestGoldenTemporalHistory(t *testing.T) {
 		}
 	}
 }
+
+// collidingHosts are pairs of host addresses with one replica point each that hash alike
+// (address, point index, address, point index, hash). In some pairs the lower address is the
+// longer one and in others the shorter, so only the address order Ringpop uses puts every
+// pair's points in Ringpop's order.
+var collidingHosts = []struct {
+	a    string
+	ai   int
+	b    string
+	bi   int
+	hash uint32
+}{
+	{"10.0.2.55:7234", 68, "10.0.2.215:7234", 64, 0x4c915535},
+	{"10.0.3.31:7234", 65, "10.0.5.185:7234", 2, 0xec9ad102},
+	{"10.0.1.127:7234", 22, "10.0.6.11:7234", 62, 0x224a7b5b},
+	{"10.0.4.132:7234", 42, "10.0.6.21:7234", 62, 0xfed7a8ff},
+	{"10.0.5.113:7234", 72, "10.0.6.126:7234", 29, 0x4b880913},
+	{"10.0.1.187:7234", 14, "10.0.6.213:7234", 16, 0x0a4065c2},
+}
+
+// TestGoldenCollidingHosts checks rings of hosts whose replica points collide, against
+// Ringpop's: each pair alone and all twelve hosts together, with 100 points each, for the
+// colliding replica strings as keys and shard keys "1" … "4096" (AT-RCP-12).
+func TestGoldenCollidingHosts(t *testing.T) {
+	skip32(t)
+	var all, keys []string
+	for _, c := range collidingHosts {
+		ha := farm.Fingerprint32([]byte(c.a + strconv.Itoa(c.ai)))
+		if hb := farm.Fingerprint32([]byte(c.b + strconv.Itoa(c.bi))); ha != hb || ha != c.hash {
+			t.Fatalf("%s point %d and %s point %d hash to %#08x and %#08x, want one hash", c.a, c.ai, c.b, c.bi, ha, hb)
+		}
+		all = append(all, c.a, c.b)
+		keys = append(keys, c.a+strconv.Itoa(c.ai), c.b+strconv.Itoa(c.bi))
+	}
+	for k := 1; k <= 4096; k++ {
+		keys = append(keys, strconv.Itoa(k))
+	}
+	rings := [][]string{all}
+	for _, c := range collidingHosts {
+		rings = append(rings, []string{c.a, c.b}, []string{c.b, c.a})
+	}
+	for _, addrs := range rings {
+		ref := NewRefRing(ringcompat.DefaultReplicaPoints, addrs)
+		r := ringcompat.New(ringcompat.DefaultReplicaPoints, ringMembers(addrs))
+		for _, key := range keys {
+			if got, want := r.LookupN(key, 3), ref.LookupN(key, 3); !slices.Equal(got, want) {
+				t.Fatalf("seed none, members %q, R %d: LookupN(%q, 3) = %q, Ringpop %q", addrs, ringcompat.DefaultReplicaPoints, key, got, want)
+			}
+		}
+	}
+}
