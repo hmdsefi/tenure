@@ -38,6 +38,7 @@ var digestCases = []digestCase{
 	{name: "balanced", lines: balancedLines},
 	{name: "machine", lines: machineLines},
 	{name: "assigner", lines: assignerLines},
+	{name: "ringcompat", lines: ringcompatLines},
 }
 
 // keyshardKeys returns the keys of the keyshard case: six fixed keys, then k0 … k9999.
