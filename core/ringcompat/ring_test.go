@@ -7,11 +7,13 @@ import (
 	"cmp"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/hmdsefi/tenure/core"
 	"github.com/hmdsefi/tenure/core/ringcompat"
@@ -79,10 +81,14 @@ func TestRingALookups(t *testing.T) {
 
 // TestRingDuplicatePoints checks points with equal hashes: a's point 10 and a1's point 0 both
 // hash "a10", and the lower address comes first whatever the input order, as on Ringpop's
-// ring, which returns [a a1] (and [b b1] for b and b1) (AT-RCP-05).
+// ring, which returns [a a1] (and [b b1] for b and b1); so do two unrelated addresses whose
+// points collide, where the lower address is the longer one (AT-RCP-05).
 func TestRingDuplicatePoints(t *testing.T) {
 	if ringcompat.Fingerprint32([]byte("a"+"10")) != ringcompat.Fingerprint32([]byte("a1"+"0")) {
 		t.Fatal("the replica strings differ")
+	}
+	if ringcompat.Fingerprint32([]byte("10.0.2.55:7234"+"68")) != ringcompat.Fingerprint32([]byte("10.0.2.215:7234"+"64")) {
+		t.Fatal("the replica strings of 10.0.2.55:7234 and 10.0.2.215:7234 do not collide")
 	}
 	for _, tc := range []struct {
 		addrs []string
@@ -93,10 +99,21 @@ func TestRingDuplicatePoints(t *testing.T) {
 		{[]string{"a", "a1"}, "a10", []string{"a", "a1"}},
 		{[]string{"b1", "b"}, "b10", []string{"b", "b1"}},
 		{[]string{"b", "b1"}, "b10", []string{"b", "b1"}},
+		// Unrelated addresses: point 68 of 10.0.2.55:7234 and point 64 of 10.0.2.215:7234 both
+		// hash to 0x4c915535, and "10.0.2.215:7234" < "10.0.2.55:7234" although it is longer.
+		{[]string{"10.0.2.55:7234", "10.0.2.215:7234"}, "10.0.2.55:723468", []string{"10.0.2.215:7234", "10.0.2.55:7234"}},
+		{[]string{"10.0.2.215:7234", "10.0.2.55:7234"}, "10.0.2.215:723464", []string{"10.0.2.215:7234", "10.0.2.55:7234"}},
 	} {
-		r := ringcompat.New(11, members(tc.addrs...))
+		rp := 11
+		if len(tc.addrs[0]) > 2 {
+			rp = ringcompat.DefaultReplicaPoints
+		}
+		r := ringcompat.New(rp, members(tc.addrs...))
 		if got := r.LookupN(tc.key, 2); !slices.Equal(got, tc.want) {
 			t.Errorf("ring %q: LookupN(%q, 2) = %q, want %q", tc.addrs, tc.key, got, tc.want)
+		}
+		if rp != 11 {
+			continue
 		}
 		// With 10 points the shorter address has no point 10, so the key is the longer one's.
 		r = ringcompat.New(10, members(tc.addrs...))
@@ -153,6 +170,8 @@ func TestRingEdgeCases(t *testing.T) {
 		{0, dup, "ringcompat: replicaPoints must be at least 1, got 0"},
 		{1, dup, `ringcompat: duplicate member ID "a"`},
 		{100, []core.Member{{ID: "x\n", Addr: "1"}, {ID: "x\n", Addr: "2"}}, `ringcompat: duplicate member ID "x\n"`},
+		{1, []core.Member{{ID: "a", Addr: "x"}, {ID: "b", Addr: "x"}, {ID: "b", Addr: "y"}}, `ringcompat: duplicate member ID "b"`},
+		{1, []core.Member{{ID: "a", Addr: "x"}, {ID: "a", Addr: "x"}}, `ringcompat: duplicate member ID "a"`},
 	} {
 		got := panicText(func() { ringcompat.New(tc.r, tc.members) })
 		if got != tc.want {
@@ -309,6 +328,27 @@ func TestRingPlacementContract(t *testing.T) {
 	}
 	if got := r.Members(); got[0].Addr != "10.0.0.1:7234" || got[1].ID != "m1" {
 		t.Errorf("Members after changing New's input = %v", got)
+	}
+
+	// Rank and Members return the members as New got them, every field included.
+	t0 := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+	full := []core.Member{
+		{ID: "h1", Addr: "10.0.0.1:7234", Meta: map[string]string{"zone": "a"}, Slot: 3, JoinAt: t0},
+		{ID: "h2", Addr: "10.0.0.2:7234", Draining: true, Slot: -1, LeaveAt: t0.Add(time.Minute)},
+		{ID: "h3", Addr: "10.0.0.3:7234", Meta: map[string]string{"zone": "b"}, Slot: 0},
+	}
+	fr := ringcompat.New(ringcompat.DefaultReplicaPoints, full)
+	if got := fr.Members(); !reflect.DeepEqual(got, full) {
+		t.Errorf("Members = %+v, want %+v", got, full)
+	}
+	for k := range 50 {
+		key := strconv.Itoa(k)
+		for _, m := range fr.Rank("", key, 3) {
+			i := slices.IndexFunc(full, func(f core.Member) bool { return f.Addr == m.Addr })
+			if i < 0 || !reflect.DeepEqual(m, full[i]) {
+				t.Fatalf("Rank(\"\", %q, 3) returned %+v, want the member New got at %s", key, m, m.Addr)
+			}
+		}
 	}
 
 	// Concurrent use: every goroutine sees the same results (run with -race).
