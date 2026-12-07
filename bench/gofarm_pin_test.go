@@ -4,6 +4,7 @@
 package bench
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,7 +33,9 @@ func skip32(t *testing.T) {
 }
 
 // goFarmVersion returns the version of go-farm built into the running binary, its
-// replacement's version if it is replaced, or "none" if it is not built in.
+// replacement's version if it is replaced, or "none" if it is not built in. Test binaries of Go
+// 1.26 list no dependencies at all; then it builds and runs ./internal/gofarmpin, which reads
+// the same build information from a binary of this module's build list.
 func goFarmVersion(t *testing.T) string {
 	t.Helper()
 	bi, ok := debug.ReadBuildInfo()
@@ -48,7 +51,18 @@ func goFarmVersion(t *testing.T) string {
 		}
 		return d.Version
 	}
-	return "none"
+	if len(bi.Deps) > 0 {
+		return "none"
+	}
+	gobin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("the test binary lists no dependencies and there is no go command: %v", err)
+	}
+	out, err := exec.Command(gobin, "run", "./internal/gofarmpin").CombinedOutput() //nolint:gosec // G204: the go command with fixed arguments.
+	if err != nil {
+		t.Fatalf("go run ./internal/gofarmpin: %v\n%s", err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // TestGoldenGoFarmPin checks that the golden tests run against the go-farm Temporal builds
@@ -62,7 +76,8 @@ func TestGoldenGoFarmPin(t *testing.T) {
 
 // TestGoldenGoFarmPinNeedsRequirement checks that the pin is this module's own doing: in a
 // scratch copy of the module without the go-farm requirement, go mod tidy falls back to the
-// go-farm ringpop-go requires, and TestGoldenGoFarmPin fails there (AT-RCP-10).
+// go-farm ringpop-go requires, and TestGoldenGoFarmPin fails there (AT-RCP-10). It copies the
+// module's Go files, go.mod and go.sum, subdirectories included.
 func TestGoldenGoFarmPinNeedsRequirement(t *testing.T) {
 	skip32(t)
 	gobin, err := exec.LookPath("go")
@@ -74,22 +89,26 @@ func TestGoldenGoFarmPinNeedsRequirement(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	entries, err := os.ReadDir(".")
+	err = filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		name := d.Name()
+		if name != "go.mod" && name != "go.sum" && !strings.HasSuffix(name, ".go") {
+			return nil
+		}
+		data, err := os.ReadFile(path) //nolint:gosec // G122: a test copying its own module directory
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o600) //nolint:gosec // G703: path is a file of this module
+	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || name != "go.mod" && name != "go.sum" && !strings.HasSuffix(name, ".go") {
-			continue
-		}
-		data, err := os.ReadFile(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil { //nolint:gosec // G703: name is a file of this directory
-			t.Fatal(err)
-		}
 	}
 	env := append(os.Environ(), "GOWORK=off", "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local")
 	run := func(args ...string) (string, error) {
