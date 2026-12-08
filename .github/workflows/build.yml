@@ -46,6 +46,11 @@ jobs:
         with:
           version: v2.14.0
           working-directory: gossip
+      - name: golangci-lint (bench)
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.14.0
+          working-directory: bench
       - name: golangci-lint (examples)
         uses: golangci/golangci-lint-action@v9
         with:
@@ -466,6 +471,27 @@ jobs:
       - name: server log after a failure
         if: failure()
         run: docker logs --tail 200 etcd || true
+
+  bench:
+    name: bench (tests, benchmarks once, purego)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: bench/go.sum
+      # The golden tests compare core/ringcompat with Ringpop's hash ring and go-farm: here with
+      # go-farm's amd64 assembly, and below with its generic code.
+      - name: test the bench module with -race
+        run: go -C bench test -race -count=1 ./...
+      - name: test the bench module with go-farm's generic code (purego)
+        run: go -C bench test -count=1 -tags purego ./...
+      - name: run every benchmark once
+        run: go -C bench test -count=1 -run '^$' -bench . -benchtime 1x ./...
 
   examples-k8s:
     name: examples on kind

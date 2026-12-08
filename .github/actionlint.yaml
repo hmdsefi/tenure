@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # The self-hosted runner bench.yml targets.
+  labels:
+    - tenure-bench

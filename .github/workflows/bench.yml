@@ -1,0 +1,55 @@
+name: bench
+
+# The micro benchmarks of the bench module on the self-hosted tenure-bench runner (fixed
+# hardware, performance governor): every week, for every release tag and by hand. Its micro
+# artifact holds the raw results a published result set is made from.
+on:
+  schedule:
+    - cron: '41 2 * * 1' # 02:41 UTC, every Monday
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  micro:
+    name: micro benchmarks (tenure-bench)
+    runs-on: [self-hosted, tenure-bench]
+    timeout-minutes: 180
+    env:
+      GOWORK: 'off'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: bench/go.sum
+      - name: environment
+        run: |
+          mkdir -p "$RUNNER_TEMP/micro"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "ref: $GITHUB_REF"
+            go version
+            echo "runner: $RUNNER_NAME"
+            uname -a
+          } | tee "$RUNNER_TEMP/micro/env.txt"
+      - name: golden tests
+        run: go -C bench test -count=1 -run Golden ./
+      - name: micro benchmarks
+        run: |
+          set -o pipefail
+          go -C bench test -run '^$' -bench . -benchmem -count 10 ./ | tee "$RUNNER_TEMP/micro/micro.txt"
+      - name: micro benchmarks with go-farm's generic code (purego)
+        run: |
+          set -o pipefail
+          go -C bench test -tags purego -run '^$' -bench . -benchmem -count 10 ./ | tee "$RUNNER_TEMP/micro/micro-purego.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: micro
+          path: ${{ runner.temp }}/micro
