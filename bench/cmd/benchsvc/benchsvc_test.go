@@ -250,6 +250,26 @@ func TestRequestCounts(t *testing.T) {
 	}
 }
 
+// TestStartNode checks that a start that fails is tried again until it succeeds, or until the
+// process is told to stop.
+func TestStartNode(t *testing.T) {
+	failure, want := errors.New("no route to host"), new(tenure.Node)
+	calls := 0
+	got, err := startNode(t.Context(), func() (*tenure.Node, error) {
+		if calls++; calls < 3 {
+			return nil, failure
+		}
+		return want, nil
+	})
+	if got != want || err != nil || calls != 3 {
+		t.Errorf("after %d calls startNode returns %p, %v, want the third call's node", calls, got, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	if _, err := startNode(ctx, func() (*tenure.Node, error) { cancel(); return nil, failure }); !errors.Is(err, failure) {
+		t.Errorf("a process told to stop gets %v, want the error of the start", err)
+	}
+}
+
 // TestRunNeedsPod checks the error outside a pod.
 func TestRunNeedsPod(t *testing.T) {
 	for _, key := range []string{"POD_NAME", "POD_IP", "POD_NAMESPACE"} {

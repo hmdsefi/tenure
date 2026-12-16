@@ -55,6 +55,10 @@ const (
 	// closeTimeout bounds the handover on SIGTERM; it is shorter than a pod's default grace
 	// period of 30 s.
 	closeTimeout = 25 * time.Second
+	// startPatience is how long to try to start the node, and startRetry the time between two
+	// attempts.
+	startPatience = time.Minute
+	startRetry    = 250 * time.Millisecond
 	// crashStatus is the exit status of a process that SIGKILL ended.
 	crashStatus = 137
 )
@@ -100,7 +104,8 @@ func run(ctx context.Context, stdout io.Writer, shards, slots int, crash bool) e
 	stopCounts := counts.report(out, countPeriod)
 	defer stopCounts()
 	adapter := k8s.New(client, env["POD_NAMESPACE"], group)
-	node, err := tenure.Start(ctx, config(tenure.Member{ID: env["POD_NAME"], Addr: net.JoinHostPort(env["POD_IP"], port)}, adapter, adapter, shards, slots, out))
+	cfg := config(tenure.Member{ID: env["POD_NAME"], Addr: net.JoinHostPort(env["POD_IP"], port)}, adapter, adapter, shards, slots, out)
+	node, err := startNode(ctx, func() (*tenure.Node, error) { return tenure.Start(ctx, cfg) })
 	if err != nil {
 		return err
 	}
@@ -118,6 +123,24 @@ func run(ctx context.Context, stdout io.Writer, shards, slots int, crash bool) e
 	closeCtx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 	defer cancel()
 	return errors.Join(err, node.Close(closeCtx), server.Close())
+}
+
+// startNode calls start until it succeeds, for at most startPatience. On some clusters a new pod
+// reaches the API server only after a moment, and a container that exits for that would start
+// again with its output cut in two.
+func startNode(ctx context.Context, start func() (*tenure.Node, error)) (*tenure.Node, error) {
+	deadline := time.Now().Add(startPatience)
+	for {
+		node, err := start()
+		if err == nil || ctx.Err() != nil || time.Now().After(deadline) {
+			return node, err
+		}
+		_, _ = fmt.Fprintln(os.Stderr, "benchsvc: trying again:", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(startRetry):
+		}
+	}
 }
 
 // config returns the node's configuration: one unfenced space whose shards do nothing until
