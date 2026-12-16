@@ -219,7 +219,7 @@ func (x *experiment) measure(d *e3.Data) error {
 	x.add(writes, formatCount, float64(w.Measured))
 	x.add(expected, formatCount, float64(w.Expected))
 	x.add(perMember, formatHundredth, w.PerMember(time.Duration(d.RetryPeriod)))
-	x.add(extraWrites, formatCount, math.Round(w.BeyondRenewals(time.Duration(d.RetryPeriod))))
+	x.add(extraWrites, formatCount, math.Round(w.BeyondRenewals(time.Duration(d.RetryPeriod)))+0) // + 0: not "-0"
 	x.add(memberTime, formatTenth, w.MemberTime.Seconds())
 	server, pods, err := d.CrossCheck()
 	if err != nil {
