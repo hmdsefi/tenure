@@ -18,8 +18,6 @@ import (
 )
 
 const (
-	// probeInterval is the time between two probes of one shard.
-	probeInterval = 100 * time.Millisecond
 	// hopTimeout bounds one request of a probe, and maxHops the number of them.
 	hopTimeout = 200 * time.Millisecond
 	maxHops    = 3
@@ -61,7 +59,7 @@ func newProber(pods func() []pod, out io.Writer) *prober {
 	}
 }
 
-// run probes each of shards every probeInterval until ctx ends, and returns once the probes under
+// run probes each of shards every e3.ProbeInterval until ctx ends, and returns once the probes under
 // way have ended. The shards' probes are spread evenly over the interval. Probes start on
 // schedule whether or not earlier ones have ended, so a slow answer never hides a failed probe.
 func (p *prober) run(ctx context.Context, shards []int) error {
@@ -79,7 +77,7 @@ func (p *prober) run(ctx context.Context, shards []int) error {
 	var probes sync.WaitGroup
 	start := time.Now()
 	for n := 0; ; n++ {
-		at := start.Add(time.Duration(n) * probeInterval / time.Duration(len(shards)))
+		at := start.Add(time.Duration(n) * e3.ProbeInterval / time.Duration(len(shards)))
 		if wait := time.Until(at); wait > 0 {
 			select {
 			case <-ctx.Done():
