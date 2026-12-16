@@ -107,7 +107,10 @@ func TestGoldenGoFarmPinNeedsRequirement(t *testing.T) {
 				out, err := cmd.CombinedOutput()
 				return string(out), err
 			}
-			edits := append([][]string{{"mod", "edit", "-replace", "github.com/hmdsefi/tenure=" + root}}, tc.edits...)
+			edits := append([][]string{{
+				"mod", "edit", "-replace", "github.com/hmdsefi/tenure=" + root,
+				"-replace", "github.com/hmdsefi/tenure/k8s=" + filepath.Join(root, "k8s"),
+			}}, tc.edits...)
 			for _, args := range edits {
 				if out, err := run(args...); err != nil {
 					t.Fatalf("go %s: %v\n%s", strings.Join(args, " "), err, out)
