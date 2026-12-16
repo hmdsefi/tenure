@@ -284,9 +284,34 @@ func TestKilledPodGap(t *testing.T) {
 		kill(s)
 		s.run.Pods[2].Deleted = 0
 	}, e3.CrashSlots))
-	want := "benchreport: " + dir + "/crash-slots/1: shard 2: term 10 of c has neither a shard.releasing event nor a deleted pod\n"
+	want := "benchreport: " + dir + "/crash-slots/1: shard 2: term 10 of c has neither an event of its end nor a deleted pod\n"
 	if code, stderr, _ := runReport(t, dir); code != 1 || stderr != want {
 		t.Errorf("a gap without a start: exits %d with %q, want 1 with %q", code, stderr, want)
+	}
+}
+
+// TestExpiredGap checks the end of a term that the owner did not release: the first of the events
+// that end it counts, not the later deletion of its pod, and an overlap of two owners that the clocks
+// do not explain is refused.
+func TestExpiredGap(t *testing.T) {
+	expire := func(at int64) func(s *synthetic) {
+		return func(s *synthetic) {
+			s.event("c", at+100*ms, "shard.lost", 2, 10)
+			s.event("c", at, "shard.expired", 2, 10)
+			s.event("a", 1000*ms, "shard.acquired", 2, 11)
+			s.run.Pods[2].Deleted = trigger + 2000*ms
+		}
+	}
+	for at, want := range map[int64]string{400 * ms: "600 ms", 1004 * ms: "0 ms"} {
+		summary := summarize(t, e3Set, e3Files(t, expire(at), e3.ScaleDown))
+		if row := tableRow(t, summary, "Ownership gaps", "`scale-down`"); row[gapMax] != want {
+			t.Errorf("a term that expired %d ms after the trigger leaves a gap of %s, want %s", at/ms, row[gapMax], want)
+		}
+	}
+	dir := writeSet(t, e3Set, e3Files(t, expire(1100*ms), e3.ScaleDown))
+	want := "benchreport: " + dir + "/scale-down/1: shard 2: term 11 began 100ms before term 10 of c had ended\n"
+	if code, stderr, _ := runReport(t, dir); code != 1 || stderr != want {
+		t.Errorf("two owners at once: exits %d with %q, want 1 with %q", code, stderr, want)
 	}
 }
 
@@ -372,7 +397,7 @@ func TestWritesExpectation(t *testing.T) {
 		}
 	}, e3.DeploySlots))
 	row := tableRow(t, summary, "Kubernetes API writes", "`deploy-slots`")
-	for column, want := range map[string]string{memberTime: "180.0", writes: "99", expected: "98", perMember: "1.10"} {
+	for column, want := range map[string]string{memberTime: "180.0", writes: "99", expected: "98", perMember: "1.10", extraWrites: "9"} {
 		if row[column] != want {
 			t.Errorf("%s is %s, want %s", column, row[column], want)
 		}
@@ -410,8 +435,8 @@ func TestE3Summary(t *testing.T) {
 			t.Errorf("the losses lack %q:\n%s", want, losses)
 		}
 	}
-	if n := strings.Count(losses, "| `deploy-slots` |"); n != 6 { // the 99th percentile of 4 shards is the worst
-		t.Errorf("%d losses, want 6:\n%s", n, losses)
+	if n := strings.Count(losses, "| `deploy-slots` |"); n != 4 {
+		t.Errorf("%d losses, want 4:\n%s", n, losses)
 	}
 
 	for _, tc := range []struct {
@@ -431,6 +456,12 @@ func TestE3Summary(t *testing.T) {
 		{"other settings", func(f map[string]string) {
 			f["deploy-ids/3/run.json"] = strings.Replace(f["deploy-ids/3/run.json"], `"probe_interval":"100ms"`, `"probe_interval":"200ms"`, 1)
 		}, "/deploy-ids/3: run.json has other settings than repetition 1"},
+		{"an API server that could not be read", func(f map[string]string) {
+			f["deploy-ids/4/apiserver.csv"] = strings.Replace(f["deploy-ids/4/apiserver.csv"], "run,start,1000", "run,start,0", 1)
+		}, "/deploy-ids/4: apiserver.csv: the run window goes from 0 to 1210 writes"},
+		{"another API server at the end", func(f map[string]string) {
+			f["deploy-ids/4/apiserver.csv"] = strings.Replace(f["deploy-ids/4/apiserver.csv"], "idle,end,160", "idle,end,60", 1)
+		}, "/deploy-ids/4: apiserver.csv: the idle window goes from 100 to 60 writes"},
 		{"no experiment", func(f map[string]string) {
 			for path := range f {
 				if path != "env.json" {
