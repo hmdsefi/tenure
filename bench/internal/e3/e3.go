@@ -78,7 +78,8 @@ type Run struct {
 	Slots      int    `json:"slots"`
 	// Replicas is the number of replicas before the trigger.
 	Replicas int `json:"replicas"`
-	// Trigger is when the change was started, and End when the observation stopped.
+	// Trigger is when collect saw the change reach the API server, or, in an experiment without
+	// one, when the observation began, and End when it stopped.
 	Trigger int64 `json:"trigger_unix_nano"`
 	End     int64 `json:"end_unix_nano"`
 	// The intervals between two probes of one shard and between two polls of the tables, and the

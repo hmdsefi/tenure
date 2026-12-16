@@ -65,20 +65,23 @@ func (d *Data) PodsReplaced() int {
 	return max(added, deleted)
 }
 
-// Gaps returns the time each shard that moved had no owner, by the pods' events: from the
-// shard.releasing event of one term to the shard.acquired event of the next, or, when the owner
-// was killed and wrote no such event, from the deletion of its pod. The times are those of two
-// pods, so each gap may be off by ClockError.
+// Gaps returns the time each shard that moved had no owner, by the pods' events: from the end of
+// one term to the shard.acquired event of the next. A term ends with the first of its
+// shard.releasing, shard.expired and shard.lost events or, when the owner was killed and wrote
+// none, with the deletion of its pod. The times are those of two pods, so each gap may be off by
+// ClockError: a gap below 0 by no more than that counts as 0.
 func (d *Data) Gaps() ([]time.Duration, error) {
-	released := make(map[int]map[uint64]int64) // shard → term → time of shard.releasing
-	acquired := make(map[int][]Event)          // shard → acquisitions, by term
+	ended := make(map[int]map[uint64]int64) // shard → term → its end
+	acquired := make(map[int][]Event)       // shard → acquisitions, by term
 	for _, e := range d.Events {
 		switch e.Kind {
-		case "shard.releasing":
-			if released[e.Shard] == nil {
-				released[e.Shard] = make(map[uint64]int64)
+		case "shard.releasing", "shard.expired", "shard.lost":
+			if ended[e.Shard] == nil {
+				ended[e.Shard] = make(map[uint64]int64)
 			}
-			released[e.Shard][e.Term] = e.Time.UnixNano()
+			if at, ok := ended[e.Shard][e.Term]; !ok || e.Time.UnixNano() < at {
+				ended[e.Shard][e.Term] = e.Time.UnixNano()
+			}
 		case "shard.acquired":
 			acquired[e.Shard] = append(acquired[e.Shard], e)
 		}
@@ -95,13 +98,18 @@ func (d *Data) Gaps() ([]time.Duration, error) {
 			if i == 0 {
 				return nil, fmt.Errorf("shard %d: no event of the owner before term %d", shard, a.Term)
 			}
-			from, ok := released[shard][as[i-1].Term]
+			before := as[i-1]
+			from, ok := ended[shard][before.Term]
 			if !ok {
-				if from, ok = d.deletion(as[i-1]); !ok {
-					return nil, fmt.Errorf("shard %d: term %d of %s has neither a shard.releasing event nor a deleted pod", shard, as[i-1].Term, as[i-1].Pod)
+				if from, ok = d.deletion(before); !ok {
+					return nil, fmt.Errorf("shard %d: term %d of %s has neither an event of its end nor a deleted pod", shard, before.Term, before.Pod)
 				}
 			}
-			gaps = append(gaps, time.Duration(t-from))
+			gap := time.Duration(t - from)
+			if gap < -d.ClockError() {
+				return nil, fmt.Errorf("shard %d: term %d began %v before term %d of %s had ended", shard, a.Term, -gap, before.Term, before.Pod)
+			}
+			gaps = append(gaps, max(0, gap))
 		}
 	}
 	return gaps, nil
@@ -195,6 +203,12 @@ func (w WriteCount) PerMember(retry time.Duration) float64 {
 		return 0
 	}
 	return float64(w.Measured) * float64(retry) / float64(w.MemberTime)
+}
+
+// BeyondRenewals returns the measured writes without those that keep the members' sessions, one
+// per member per RetryPeriod. Unlike the total it does not grow with the length of the window.
+func (w WriteCount) BeyondRenewals(retry time.Duration) float64 {
+	return float64(w.Measured) - float64(w.MemberTime)/float64(retry)
 }
 
 // CountWrites counts the writes from the trigger to the end.
@@ -304,6 +318,12 @@ func ServerWrites(counts []APICount) (writes float64, from, to int64, err error)
 	idle := at["idle end"].UnixNano - at["idle start"].UnixNano
 	if idle <= 0 || to <= from {
 		return 0, 0, 0, fmt.Errorf("%s: a window does not end after its start", APIServerFile)
+	}
+	for _, k := range []string{"idle", "run"} {
+		// A count of 0 is a failed or forbidden request: every cluster has writes to Leases.
+		if at[k+" start"].Count <= 0 || at[k+" end"].Count < at[k+" start"].Count {
+			return 0, 0, 0, fmt.Errorf("%s: the %s window goes from %d to %d writes", APIServerFile, k, at[k+" start"].Count, at[k+" end"].Count)
+		}
 	}
 	others := float64(at["idle end"].Count-at["idle start"].Count) * float64(to-from) / float64(idle)
 	return float64(at["run end"].Count-at["run start"].Count) - others, from, to, nil

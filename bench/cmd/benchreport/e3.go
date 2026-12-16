@@ -35,11 +35,11 @@ func (m *measured) median() float64 { return percentile(m.values, 50) }
 
 // String returns the median over the repetitions, with the smallest and the largest value.
 func (m *measured) String() string {
-	lo, hi := slices.Min(m.values), slices.Max(m.values)
+	lo, hi := m.format(slices.Min(m.values)), m.format(slices.Max(m.values))
 	if lo == hi {
-		return m.format(lo)
+		return lo
 	}
-	return fmt.Sprintf("%s (%s to %s)", m.format(m.median()), m.format(lo), m.format(hi))
+	return fmt.Sprintf("%s (%s to %s)", m.format(m.median()), lo, hi)
 }
 
 // percentile returns the p-th percentile of values: the middle of the two middle values for an
@@ -103,13 +103,17 @@ const (
 	writes       = "API writes"
 	expected     = "API writes expected"
 	perMember    = "API writes per member per RetryPeriod"
+	extraWrites  = "API writes beyond session renewals"
 	memberTime   = "member-seconds covered"
 	serverWrites = "Lease writes, API server"
 	podWrites    = "Lease writes, pods"
 )
 
+// e3Compared are the measures variants are compared on. The 99th percentiles are not among them,
+// because with up to 100 shards they are the worst shard's, nor are the API writes as a whole,
+// because they grow with the length of a run.
 var e3Compared = []string{
-	probesMedian, probesP99, probesMax, probesSum, gapMedian, gapP99, gapMax, gapSum, convergence, moves, movesPerPod, writes, perMember,
+	probesMedian, probesMax, probesSum, gapMedian, gapMax, gapSum, convergence, moves, movesPerPod, extraWrites,
 }
 
 // An experiment holds the measures of one experiment over its repetitions.
@@ -215,6 +219,7 @@ func (x *experiment) measure(d *e3.Data) error {
 	x.add(writes, formatCount, float64(w.Measured))
 	x.add(expected, formatCount, float64(w.Expected))
 	x.add(perMember, formatHundredth, w.PerMember(time.Duration(d.RetryPeriod)))
+	x.add(extraWrites, formatCount, math.Round(w.BeyondRenewals(time.Duration(d.RetryPeriod))))
 	x.add(memberTime, formatTenth, w.MemberTime.Seconds())
 	server, pods, err := d.CrossCheck()
 	if err != nil {
@@ -268,7 +273,7 @@ func summarizeE3(set *resultSet) (*summary, error) {
 			fmt.Sprintf("How long each shard had no owner that answered a probe within three hops, from the change to the end of the run: its failed probes times the probe interval of %v, which is also the resolution.", probe),
 			[]string{probesMedian, probesP99, probesMax, probesSum}},
 		{"Ownership gaps",
-			"How long each shard that moved had no owner, by the pods' own events: from `shard.releasing`, or the deletion of a killed pod, to the next `shard.acquired`. Both times come from the clocks of the pods' nodes, so a gap may be off by the clock error.",
+			"How long each shard that moved had no owner, by the pods' own events: from the end of one ownership (`shard.releasing`, `shard.expired`, `shard.lost`, or the deletion of a killed pod) to the next `shard.acquired`. Both times come from the clocks of the pods' nodes, so a gap may be off by the clock error.",
 			[]string{gapMedian, gapP99, gapMax, gapSum, gapError}},
 		{"Convergence",
 			fmt.Sprintf("From the change until every pod agreed for good on one owner, holder and term per shard and routed to it, polled every %v. For a rolling update this includes the time Kubernetes takes to replace the pods.", poll),
@@ -278,7 +283,7 @@ func summarizeE3(set *resultSet) (*summary, error) {
 			[]string{moves, replaced, movesPerPod}},
 		{"Kubernetes API writes",
 			fmt.Sprintf("The writing requests the pods sent over the run, next to what the design says they need: one write per member per RetryPeriod (%v) for its session, plus two per move.", retry),
-			[]string{memberTime, writes, expected, perMember}},
+			[]string{memberTime, writes, expected, perMember, extraWrites}},
 		{"API server cross-check",
 			"The API server's own count of writes to Leases over the run, minus those of the cluster's other clients, estimated from a window without benchsvc pods, next to the pods' count over the same time.",
 			[]string{serverWrites, podWrites}},
