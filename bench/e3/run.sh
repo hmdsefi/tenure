@@ -93,6 +93,7 @@ repetition() {
     exit 1
   }
 
+  kubectl delete namespace "$ns" --ignore-not-found > /dev/null # left by a run that failed
   kubectl create namespace "$ns" > /dev/null
   rm -rf "$dir"
   mkdir -p "$dir"
