@@ -93,6 +93,20 @@ func TestRestartedCounts(t *testing.T) {
 	}
 }
 
+// TestCrossCheckHandover checks the pods' side of the cross-check for a pod that renews every 2 s
+// and hands over 21 shards right after the window begins: all 21 writes belong to the window.
+func TestCrossCheckHandover(t *testing.T) {
+	const s = int64(time.Second)
+	d := &Data{Run: Run{RetryPeriod: Duration(2 * time.Second)}, APIServer: []APICount{{0, "idle", "start", 5}, {s, "idle", "end", 5}, {100 * s, "run", "start", 5}, {160 * s, "run", "end", 45}}}
+	for _, c := range [][2]int64{{84, 40}, {94, 45}, {102, 70}} {
+		d.Writes = append(d.Writes, Write{UnixNano: c[0] * s, Pod: "a", Method: "PUT", Path: "/x", Count: c[1]})
+	}
+	// At 100 s the pod has written 45 and 3 renewals; it ends at 70.
+	if _, pods, err := d.CrossCheck(); err != nil || pods != 22 {
+		t.Errorf("the pods' count is %g, %v, want 22", pods, err)
+	}
+}
+
 // TestPartialCounts checks the writes of pods that start and end during the run: each counts
 // from its first count to its last, and one that ended before the trigger not at all.
 func TestPartialCounts(t *testing.T) {
