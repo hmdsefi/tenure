@@ -44,12 +44,13 @@ func (d *Data) gone(pod string) int64 {
 	return 0
 }
 
-// ShardsPerHost returns how many shards each history host had taken and not given up at the
-// trigger, when the cluster had long been at rest.
+// ShardsPerHost returns how many shards each history host had taken and not given up right before
+// the trigger, when the cluster had long been at rest. In a crash the trigger is the very instant
+// at which the killed host was seen to go.
 func (d *Data) ShardsPerHost() ([]int, error) {
 	owner := make(map[int]string)
 	for _, e := range d.byTime() {
-		if e.UnixNano > d.Trigger {
+		if e.UnixNano >= d.Trigger {
 			break
 		}
 		if e.Acquired {
@@ -63,7 +64,7 @@ func (d *Data) ShardsPerHost() ([]int, error) {
 	}
 	counts := make(map[string]int)
 	for _, p := range d.Pods {
-		if alive(p, d.Trigger) {
+		if alive(p, d.Trigger-1) {
 			counts[p.Name] = 0
 		}
 	}

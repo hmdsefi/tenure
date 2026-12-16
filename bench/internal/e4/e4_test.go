@@ -67,6 +67,11 @@ func TestShardsPerHost(t *testing.T) {
 	if got, err := d.ShardsPerHost(); err != nil || !slices.Equal(got, []int{0, 1, 2}) {
 		t.Errorf("ShardsPerHost = %v, %v, want 0, 1 and 2", got, err)
 	}
+	d.Pods[0].Leaving, d.Pods[0].Deleted = at(0), at(5) // killed: the trigger is when it was seen to go
+	d.shard("a", 2, false, 0)
+	if got, err := d.ShardsPerHost(); err != nil || !slices.Equal(got, []int{0, 1, 2}) {
+		t.Errorf("with a host killed at the trigger, ShardsPerHost = %v, %v, want 0, 1 and 2", got, err)
+	}
 	d.shard("c", 3, false, -1000)
 	if _, err := d.ShardsPerHost(); err == nil || err.Error() != "2 of 3 shards had an owner at the trigger" {
 		t.Errorf("a shard without an owner gives %v", err)
