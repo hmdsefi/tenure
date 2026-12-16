@@ -15,7 +15,8 @@
 //   - tables.jsonl.gz: a Sample per line: the ownership tables of every pod at one poll, written
 //     only for the first poll and for each poll that differs from the one before;
 //   - apiserver.csv: the header APIServerHeader and the API server's own count of writes to
-//     Leases at four instants.
+//     Leases at four instants;
+//   - shards.csv: the shards prober probed, for the reader.
 package e3
 
 import (
@@ -42,6 +43,7 @@ const (
 	WritesFile    = "writes.csv"
 	TablesFile    = "tables.jsonl.gz"
 	APIServerFile = "apiserver.csv"
+	ShardsFile    = "shards.csv"
 )
 
 // The header lines of the CSV files.
