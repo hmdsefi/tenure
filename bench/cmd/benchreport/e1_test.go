@@ -414,3 +414,70 @@ func TestFormatSeconds(t *testing.T) {
 		}
 	}
 }
+
+// TestPublishedSets checks that every result set under bench/results is complete and no trial, and
+// that benchreport writes its summary.md as it is committed.
+func TestPublishedSets(t *testing.T) {
+	for _, problem := range checkPublished("../../results") {
+		t.Error(problem)
+	}
+}
+
+// checkPublished returns what is wrong with the result sets in the directory results.
+func checkPublished(results string) (problems []string) {
+	entries, err := os.ReadDir(results)
+	if os.IsNotExist(err) {
+		return nil // nothing is published yet
+	}
+	if err != nil {
+		return []string{err.Error()}
+	}
+	for _, e := range entries {
+		got, set, err := summaryOf(filepath.Join(results, e.Name()))
+		if err != nil {
+			problems = append(problems, e.Name()+" is refused: "+err.Error())
+			continue
+		}
+		want, err := os.ReadFile(filepath.Join(results, e.Name(), "summary.md")) //nolint:gosec // G304: a file of the set
+		if err != nil || string(got) != string(want) {
+			problems = append(problems, e.Name()+": summary.md is not what benchreport writes")
+		}
+		if set.env.text(trialKey) != "" {
+			problems = append(problems, e.Name()+" is a trial")
+		}
+	}
+	return problems
+}
+
+// TestCheckPublished checks checkPublished on sets that may and may not be published.
+func TestCheckPublished(t *testing.T) {
+	micro := microText(1, even)
+	files := map[string]string{"env.json": testEnv("e1"), "micro.txt": micro, "micro-purego.txt": micro}
+	good := writeSet(t, e1Set, files)
+	results := filepath.Dir(good)
+	check := func(want string) {
+		t.Helper()
+		if got := strings.Join(checkPublished(results), "\n"); got != want {
+			t.Errorf("the problems are %q, want %q", got, want)
+		}
+	}
+	check(e1Set + ": summary.md is not what benchreport writes") // there is none
+	runReport(t, good)
+	check("")
+	if err := os.WriteFile(filepath.Join(good, "summary.md"), []byte("edited"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(e1Set + ": summary.md is not what benchreport writes")
+	if err := os.WriteFile(filepath.Join(good, "env.json"), []byte(strings.Replace(testEnv("e1"), "{", `{"trial": "A laptop.",`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runReport(t, good)
+	check(e1Set + " is a trial")
+	if err := os.Remove(filepath.Join(good, "micro.txt")); err != nil {
+		t.Fatal(err)
+	}
+	check(e1Set + " is refused: " + good + ": missing micro.txt")
+	if got := checkPublished(filepath.Join(results, "none")); got != nil {
+		t.Errorf("without any set the problems are %q", got)
+	}
+}
