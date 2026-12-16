@@ -204,6 +204,9 @@ func TestE4Summary(t *testing.T) {
 		!strings.Contains(summary, "| `tenure-k8s`, "+strings.TrimPrefix(of, ": ")+" | median shard gap | 900 ms | 400 ms (`ringpop`) | +125.0% (p=") {
 		t.Errorf("the loss on the median gap does not state both values:\n%s", lossSection(t, summary))
 	}
+	if !strings.Contains(summary, "## Shard gaps"+of+"\n\nA gap is not downtime for clients") {
+		t.Error("the summary does not say what a shard gap means")
+	}
 	if !strings.Contains(summary, "This set does not have `deploy`, 512 history shards, 10 history hosts; ") {
 		t.Error("the summary does not name the sizes it lacks")
 	}

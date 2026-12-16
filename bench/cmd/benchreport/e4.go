@@ -52,13 +52,15 @@ var e4Compared = []string{
 
 // e4Tables are the tables of each case, with their columns.
 var e4Tables = []struct {
-	title   string
-	columns []string
+	title, intro string
+	columns      []string
 }{
-	{"Balance and moves", []string{mostShards, shardRatio, shardMoves, movesReplaced}},
-	{"Shard gaps", []string{shardGapMedian, shardGapP99, shardGapMax, shardGapSum, shardGapError}},
-	{"Convergence and API writes", []string{ringConverged, leaseWrites, leaseRate}},
-	{"Workflows", []string{windowDuring, errorsBefore, errorsDuring, errorShare, unfinished, slowBefore, slowDuring, p99Before, p99During}},
+	{"Balance and moves", "", []string{mostShards, shardRatio, shardMoves, movesReplaced}},
+	{"Shard gaps", "A gap is not downtime for clients: a history host takes a shard within milliseconds when a request for it arrives, and otherwise at its next look at all shards, once a minute. " +
+		"What waits through a gap is the shard's background work, such as timers. What clients saw is in the table \"Workflows\".",
+		[]string{shardGapMedian, shardGapP99, shardGapMax, shardGapSum, shardGapError}},
+	{"Convergence and API writes", "", []string{ringConverged, leaseWrites, leaseRate}},
+	{"Workflows", "", []string{windowDuring, errorsBefore, errorsDuring, errorShare, unfinished, slowBefore, slowDuring, p99Before, p99During}},
 }
 
 // readE4 reads every repetition of one experiment, size and configuration and computes its
@@ -198,7 +200,7 @@ func summarizeE4(set *resultSet) (*summary, error) {
 					return nil, fmt.Errorf("%s: no %s to compare with", filepath.Join(set.dir, name, size), e4.Ringpop)
 				}
 				for i, t := range e4Tables {
-					sec := section{title: t.title + ": " + title, head: append([]string{"Configuration"}, t.columns...)}
+					sec := section{title: t.title + ": " + title, intro: t.intro, head: append([]string{"Configuration"}, t.columns...)}
 					for _, x := range found {
 						row := []string{"`" + x.name + "`"}
 						for _, c := range t.columns {
