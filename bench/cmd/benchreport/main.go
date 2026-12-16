@@ -60,6 +60,7 @@ var summarizers = map[string]func(*resultSet) (*summary, error){
 	"e1": summarizeE1,
 	"e2": summarizeE2,
 	"e3": summarizeE3,
+	"e4": summarizeE4,
 }
 
 // report checks the result set in dir and writes its summary.md.
