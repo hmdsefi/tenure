@@ -1,0 +1,83 @@
+# collect, and a pod on every node for history hosts that serves the node's clock and has pulled
+# the Temporal image, so that no pull falls into a run. run.sh fills in the images and the arguments.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: driver
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: driver
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: driver
+subjects:
+  - kind: ServiceAccount
+    name: driver
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: driver
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: clock
+spec:
+  selector:
+    matchLabels: {app: clock}
+  template:
+    metadata:
+      labels: {app: clock}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {tenure-bench: service}
+      initContainers:
+        - name: pull
+          image: __TEMPORAL_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/true"]
+      containers:
+        - name: clock
+          image: __BENCH_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/collect", "clock"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: driver
+spec:
+  serviceAccountName: driver
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  nodeSelector: {tenure-bench: driver}
+  securityContext: {fsGroup: 65532}
+  volumes:
+    - name: out
+      emptyDir: {}
+  containers:
+    - name: collect
+      image: __BENCH_IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: ["/collect", "temporal", "-experiment", "__EXPERIMENT__", "-configuration", "__CONFIGURATION__",
+                "-history-shards", "__HISTORY_SHARDS__", "-history-hosts", "__HISTORY_REPLICAS__", "-repetition", "__REPETITION__",
+                "-rate", "__RATE__", "-before", "__BEFORE__s"]
+      env:
+        - name: POD_NAMESPACE
+          valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+      volumeMounts:
+        - {name: out, mountPath: /out}

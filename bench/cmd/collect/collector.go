@@ -50,6 +50,12 @@ type collector struct {
 	// changed returns when the change was seen, at or after a time, and 0 while it has not been;
 	// nil means that nothing changes and the run begins at the trigger.
 	changed func(since int64) int64
+	// clockTargets returns the pods through which the nodes' clocks are measured: those of targets
+	// unless it is set.
+	clockTargets func() []target
+	// agreed returns whether the group agrees on its members and what they own; it is sample
+	// unless it is set.
+	agreed func(ctx context.Context) bool
 	// rolledOut returns whether the change has been carried out; nil means it has been after
 	// fixed.
 	rolledOut func(ctx context.Context) (bool, error)
@@ -58,6 +64,7 @@ type collector struct {
 	settle  time.Duration // how long the group must have converged before the trigger
 	fixed   time.Duration // how long to wait without rolledOut
 	after   time.Duration // how long to go on once converged after the change
+	least   time.Duration // how long to go on after the change at least
 	patient time.Duration // how long the group may take to converge
 
 	client *http.Client
@@ -67,11 +74,13 @@ type collector struct {
 }
 
 func newCollector(out string, shards int) *collector {
-	return &collector{
+	c := &collector{
 		out: out, shards: shards,
 		poll: pollInterval, settle: settleTime, fixed: 60 * time.Second, after: 30 * time.Second, patient: 5 * time.Minute,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2}, Timeout: answerTime},
 	}
+	c.agreed = c.sample
+	return c
 }
 
 // run polls until the run has ended and returns the times of its beginning and of its end. It calls
@@ -87,7 +96,7 @@ func (c *collector) run(ctx context.Context, converged func(ctx context.Context)
 		if err := ctx.Err(); err != nil {
 			return 0, 0, err
 		}
-		agreed := c.sample(ctx)
+		agreed := c.agreed(ctx)
 		now := time.Now()
 		switch {
 		case !agreed:
@@ -145,10 +154,10 @@ func (c *collector) run(ctx context.Context, converged func(ctx context.Context)
 				since = now
 			}
 		}
-		if agreed && now.Sub(since) >= c.after {
+		if agreed && now.Sub(since) >= c.after && now.UnixNano()-trigger >= int64(c.least) {
 			return trigger, now.UnixNano(), nil
 		}
-		if now.Sub(start) > c.patient+c.after {
+		if now.Sub(start) > c.patient+c.after+c.least {
 			return 0, 0, fmt.Errorf("the group has not converged within %v of the change", c.patient)
 		}
 	}
@@ -240,7 +249,11 @@ const clockRequests = 20
 // clocks measures the offset of the clock of each node that has a pod of the group.
 func (c *collector) clocks(ctx context.Context, when string) ([]e3.Clock, error) {
 	var out []e3.Clock
-	for _, t := range c.targets() {
+	targets := c.targets
+	if c.clockTargets != nil {
+		targets = c.clockTargets
+	}
+	for _, t := range targets() {
 		if t.leaving || t.addr == "" || slices.ContainsFunc(out, func(x e3.Clock) bool { return x.Node == t.node }) {
 			continue
 		}

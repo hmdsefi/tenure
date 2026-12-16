@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: temporal-config
+data:
+  config.yaml: |
+    # enable-template
+    log:
+      stdout: true
+      level: warn # the instrumentation lines do not depend on it
+    persistence:
+      defaultStore: default
+      visibilityStore: visibility
+      numHistoryShards: {{ env "NUM_HISTORY_SHARDS" }}
+      datastores:
+        default:
+          sql:
+            pluginName: postgres12
+            databaseName: temporal
+            connectAddr: "postgresql:5432"
+            connectProtocol: tcp
+            user: temporal
+            password: temporal
+            maxConns: 20
+            maxIdleConns: 20
+            maxConnLifetime: 1h
+        visibility:
+          sql:
+            pluginName: postgres12
+            databaseName: temporal_visibility
+            connectAddr: "postgresql:5432"
+            connectProtocol: tcp
+            user: temporal
+            password: temporal
+            maxConns: 5
+            maxIdleConns: 5
+            maxConnLifetime: 1h
+    global:
+      membership:
+        maxJoinDuration: 30s
+        broadcastAddress: {{ env "POD_IP" }}
+        provider: {{ env "MEMBERSHIP_PROVIDER" }}
+        tenure:
+          kind: "{{ env "TENURE_KIND" }}"
+          placement: "{{ env "TENURE_PLACEMENT" }}"
+          gossip:
+            profile: lan
+            seeds: ["temporal-frontend-headless:6943", "temporal-history-headless:6944"]
+          kubernetes:
+            group: temporal
+    services:
+      frontend:
+        rpc: {grpcPort: 7233, membershipPort: 6933, tenureMembershipPort: 6943, bindOnIP: 0.0.0.0, httpPort: 7243}
+      history:
+        rpc: {grpcPort: 7234, membershipPort: 6934, tenureMembershipPort: 6944, bindOnIP: 0.0.0.0}
+      matching:
+        rpc: {grpcPort: 7235, membershipPort: 6935, tenureMembershipPort: 6945, bindOnIP: 0.0.0.0}
+      worker:
+        rpc: {grpcPort: 7239, membershipPort: 6939, tenureMembershipPort: 6949, bindOnIP: 0.0.0.0}
+    clusterMetadata:
+      enableGlobalNamespace: false
+      failoverVersionIncrement: 10
+      masterClusterName: active
+      currentClusterName: active
+      clusterInformation:
+        active:
+          enabled: true
+          initialFailoverVersion: 1
+          rpcName: frontend
+          rpcAddress: "temporal-frontend:7233"
+    dcRedirectionPolicy:
+      policy: noop
+    archival:
+      history:
+        state: disabled
+      visibility:
+        state: disabled
+    namespaceDefaults:
+      archival:
+        history:
+          state: disabled
+        visibility:
+          state: disabled
+    publicClient:
+      hostPort: "temporal-frontend:7233"
+    dynamicConfigClient:
+      filepath: /etc/temporal/config/dynamic.yaml
+      pollInterval: 1h
+  dynamic.yaml: |
+    # Both rings of the comparison have 100 replica points per host.
+    system.ringpopReplicaPoints:
+      - value: 100

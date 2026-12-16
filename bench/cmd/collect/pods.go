@@ -55,9 +55,9 @@ func observe(ctx context.Context, r e3.Run, workload, out string) error {
 	followCtx, stopFollowing := context.WithCancel(ctx)
 	defer stopFollowing()
 	g := newPodGroup(func(p *corev1.Pod) {
-		logs.follow(followCtx, client, namespace, p.Name, p.UID)
+		logs.follow(followCtx, client, namespace, p.Name, "", p.UID)
 	})
-	if err := g.watch(followCtx, client, namespace); err != nil {
+	if err := g.watch(followCtx, client, namespace, "app=benchsvc"); err != nil {
 		return err
 	}
 
@@ -152,7 +152,7 @@ func watchGeneration(ctx context.Context, client kubernetes.Interface, namespace
 	return func(int64) int64 { return seen.Load() }, nil
 }
 
-// A podGroup follows the benchsvc pods of a namespace.
+// A podGroup follows the pods of one service in a namespace.
 type podGroup struct {
 	started func(p *corev1.Pod) // called once per pod, when its container has started
 
@@ -169,11 +169,11 @@ type groupPod struct {
 
 func newPodGroup(started func(p *corev1.Pod)) *podGroup { return &podGroup{started: started} }
 
-// watch follows the pods until ctx ends. The pods there are when it starts are known when it
+// watch follows the pods that selector selects until ctx ends. The pods there are when it starts are known when it
 // returns.
-func (g *podGroup) watch(ctx context.Context, client kubernetes.Interface, namespace string) error {
+func (g *podGroup) watch(ctx context.Context, client kubernetes.Interface, namespace, selector string) error {
 	factory := informers.NewSharedInformerFactoryWithOptions(client, 0, informers.WithNamespace(namespace),
-		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = "app=benchsvc" }))
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = selector }))
 	informer := factory.Core().V1().Pods().Informer()
 	update := func(obj any) {
 		if p, ok := obj.(*corev1.Pod); ok {
@@ -294,15 +294,22 @@ func (g *podGroup) seen() []e3.Pod {
 	return out
 }
 
+// A follower reads the output of pods and hands each line to take.
+type follower struct {
+	take func(pod string, line []byte) error
+
+	followers sync.WaitGroup
+	mu        sync.Mutex // held while take runs
+	err       error
+}
+
 // podLogs turns the output of benchsvc pods into EventsFile and WritesFile.
 type podLogs struct {
-	followers sync.WaitGroup
+	follower
 
-	mu     sync.Mutex
 	files  []io.Closer // in the order to close them
 	events *bufio.Writer
 	writes *bufio.Writer
-	err    error
 }
 
 func newPodLogs(out string) (*podLogs, error) {
@@ -316,15 +323,17 @@ func newPodLogs(out string) (*podLogs, error) {
 	}
 	z := gzip.NewWriter(ef)
 	l := &podLogs{files: []io.Closer{z, ef, wf}, events: bufio.NewWriter(z), writes: bufio.NewWriter(wf)}
+	l.take = l.line
 	_, err = fmt.Fprintln(l.writes, e3.WriteHeader)
 	return l, err
 }
 
-// follow reads a pod's output from its start until the container ends or ctx does.
-func (l *podLogs) follow(ctx context.Context, client kubernetes.Interface, namespace, pod string, uid types.UID) {
+// follow reads the output of a pod's container, "" for a pod with one, from its start until the
+// container ends or ctx does.
+func (l *follower) follow(ctx context.Context, client kubernetes.Interface, namespace, pod, container string, uid types.UID) {
 	l.followers.Go(func() {
 		for {
-			r, err := client.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{Follow: true}).Stream(ctx)
+			r, err := client.CoreV1().Pods(namespace).GetLogs(pod, &corev1.PodLogOptions{Container: container, Follow: true}).Stream(ctx)
 			if err == nil {
 				err = l.read(pod, r)
 				_ = r.Close()
@@ -344,18 +353,21 @@ func (l *podLogs) follow(ctx context.Context, client kubernetes.Interface, names
 	})
 }
 
-func (l *podLogs) fail(err error) {
+func (l *follower) fail(err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.err = errors.Join(l.err, err)
 }
 
 // read takes in the lines of one pod's output.
-func (l *podLogs) read(pod string, r io.Reader) error {
+func (l *follower) read(pod string, r io.Reader) error {
 	s := bufio.NewScanner(r)
-	s.Buffer(nil, 1<<20)
+	s.Buffer(nil, 16<<20)
 	for s.Scan() {
-		if err := l.line(pod, s.Bytes()); err != nil {
+		l.mu.Lock()
+		err := l.take(pod, s.Bytes())
+		l.mu.Unlock()
+		if err != nil {
 			return err
 		}
 	}
@@ -375,8 +387,6 @@ func (l *podLogs) line(pod string, b []byte) error {
 		} `json:"requests"`
 	}
 	err := json.Unmarshal(b, &v)
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	switch {
 	case err == nil && v.Event != nil:
 		_, err = fmt.Fprintf(l.events, "{\"pod\":%q,\"event\":%s}\n", pod, v.Event)
