@@ -1,0 +1,123 @@
+diff --git a/common/membership/ringpop/service_resolver.go b/common/membership/ringpop/service_resolver.go
+index bc4d12efb..58ce87b4b 100644
+--- a/common/membership/ringpop/service_resolver.go
++++ b/common/membership/ringpop/service_resolver.go
+@@ -21,6 +21,7 @@ import (
+ 	"go.temporal.io/server/common/log"
+ 	"go.temporal.io/server/common/log/tag"
+ 	"go.temporal.io/server/common/membership"
++	"go.temporal.io/server/common/membership/tenurebench"
+ 	"go.temporal.io/server/common/primitives"
+ 	"go.temporal.io/server/common/util"
+ )
+@@ -290,6 +291,11 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
+ 	// if we found an add/remove event, schedule another refresh right at that time
+ 	r.scheduleRefresh(nextEvent)
+ 
++	// deferred: the line is written once the ring is in use
++	defer func() {
++		tenurebench.Ring(string(r.service), util.MapSlice(hosts, func(h *hostInfo) string { return h.GetAddress() }))
++	}()
++
+ 	newMembersMap, changedEvent := r.compareMembers(hosts)
+ 	if changedEvent == nil {
+ 		return nil, nil
+diff --git a/common/membership/tenurebench/tenurebench.go b/common/membership/tenurebench/tenurebench.go
+new file mode 100644
+index 000000000..e1eb2284e
+--- /dev/null
++++ b/common/membership/tenurebench/tenurebench.go
+@@ -0,0 +1,42 @@
++// Package tenurebench writes the lines from which tenure's benchmarks measure a Temporal cluster:
++// one for each history shard a host takes or gives up, and one for each refresh of a service
++// resolver. Each is a JSON object on standard output with the key tenure_bench, written at INFO
++// by a logger of Temporal's common/log that does not depend on the server's log configuration.
++package tenurebench
++
++import (
++	"fmt"
++	"hash/fnv"
++	"slices"
++	"strings"
++	"time"
++
++	"go.temporal.io/server/common/log"
++	"go.temporal.io/server/common/log/tag"
++)
++
++var logger = log.NewZapLogger(log.BuildZapLogger(log.Config{Stdout: true, Level: "info", Format: "json"}))
++
++// The events of a shard.
++const (
++	Acquired = "acquired"
++	Closed   = "closed"
++)
++
++// Shard says that the host at address host has taken (Acquired) or given up (Closed) a shard.
++func Shard(shardID int32, event, host string) {
++	logger.Info("tenure_bench",
++		tag.String("tenure_bench", "shard"), tag.Int64("shard", int64(shardID)), tag.String("event", event),
++		tag.String("host", host), tag.Int64("unix_nano", time.Now().UnixNano()))
++}
++
++// Ring says that the resolver of service has refreshed its ring, which now has the hosts at
++// addrs. The checksum is the 64-bit FNV-1a hash of the sorted addresses joined by commas.
++func Ring(service string, addrs []string) {
++	sorted := slices.Sorted(slices.Values(addrs))
++	h := fnv.New64a()
++	_, _ = h.Write([]byte(strings.Join(sorted, ",")))
++	logger.Info("tenure_bench",
++		tag.String("tenure_bench", "ring"), tag.String("service", service), tag.Int("members", len(sorted)),
++		tag.String("checksum", fmt.Sprintf("%016x", h.Sum64())), tag.Int64("unix_nano", time.Now().UnixNano()))
++}
+diff --git a/service/history/shard/context_impl.go b/service/history/shard/context_impl.go
+index 749add74f..61fd434d4 100644
+--- a/service/history/shard/context_impl.go
++++ b/service/history/shard/context_impl.go
+@@ -41,6 +41,7 @@ import (
+ 	"go.temporal.io/server/common/log"
+ 	"go.temporal.io/server/common/log/tag"
+ 	"go.temporal.io/server/common/membership"
++	"go.temporal.io/server/common/membership/tenurebench"
+ 	"go.temporal.io/server/common/metrics"
+ 	"go.temporal.io/server/common/namespace"
+ 	"go.temporal.io/server/common/persistence"
+@@ -1825,6 +1826,14 @@ func (s *ContextImpl) transition(request contextRequest) error {
+ 	s.stateLock.Lock()
+ 	defer s.stateLock.Unlock()
+ 
++	// benchClosed is called where the shard leaves the states in which it has an engine; losing
++	// it for a while to a persistence error is not giving it up.
++	benchClosed := func() {
++		if s.state < contextStateStopping && s.engineFuture.Ready() {
++			tenurebench.Shard(s.shardID, tenurebench.Closed, s.hostInfoProvider.HostInfo().GetAddress())
++		}
++	}
++
+ 	setStateAcquiring := func() {
+ 		s.state = contextStateAcquiring
+ 		s.contextTaggedLogger.Info("", tag.LifeCycleStarted, tag.ComponentShardContext)
+@@ -1832,6 +1841,7 @@ func (s *ContextImpl) transition(request contextRequest) error {
+ 	}
+ 
+ 	setStateStopping := func(request contextRequestStop) {
++		benchClosed()
+ 		s.state = contextStateStopping
+ 		s.stopReason = request.reason
+ 		s.contextTaggedLogger.Info("", tag.LifeCycleStopping, tag.ComponentShardContext)
+@@ -1844,6 +1854,7 @@ func (s *ContextImpl) transition(request contextRequest) error {
+ 	}
+ 
+ 	setStateStopped := func() {
++		benchClosed()
+ 		s.state = contextStateStopped
+ 		s.contextTaggedLogger.Info("", tag.LifeCycleStopped, tag.ComponentShardContext)
+ 		// Do this again in case we skipped the stopping state, which could happen
+@@ -1880,6 +1891,7 @@ func (s *ContextImpl) transition(request contextRequest) error {
+ 					return errInvalidTransition
+ 				}
+ 				s.engineFuture.Set(request.engine, nil)
++				tenurebench.Shard(s.shardID, tenurebench.Acquired, s.hostInfoProvider.HostInfo().GetAddress())
+ 			}
+ 			if !s.engineFuture.Ready() {
+ 				// we should either have an engine from a previous transition, or set one now
