@@ -87,7 +87,7 @@ func TestRestartedCounts(t *testing.T) {
 	if got.Measured != 31 || got.MemberTime != 56*time.Second {
 		t.Errorf("CountWrites = %+v, want 31 writes over 56 s", got)
 	}
-	d.APIServer = []APICount{{0, "idle", "start", 0}, {s, "idle", "end", 0}, {100 * s, "run", "start", 0}, {160 * s, "run", "end", 40}}
+	d.APIServer = []APICount{{0, "idle", "start", 5}, {s, "idle", "end", 5}, {100 * s, "run", "start", 5}, {160 * s, "run", "end", 45}}
 	if server, pods, err := d.CrossCheck(); err != nil || server != 40 || pods != 31 {
 		t.Errorf("CrossCheck = %g, %g, %v, want 40 and 31", server, pods, err)
 	}
