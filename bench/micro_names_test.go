@@ -59,7 +59,8 @@ func TestMicroBenchmarks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("running every benchmark once: %v\n%s", err, out)
 	}
-	line := regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+1\s+[0-9.]+ ns/op\s+(?:([0-9.]+ MB/s)\s+)?\d+ B/op\s+(\d+) allocs/op$`)
+	// go test leaves out the time and the throughput of a run too short for the clock to measure.
+	line := regexp.MustCompile(`^(Benchmark\S+?)(?:-\d+)?\s+1\s+(?:([0-9.]+) ns/op\s+)?(?:([0-9.]+ MB/s)\s+)?\d+ B/op\s+(\d+) allocs/op$`)
 	var got []string
 	for l := range strings.Lines(string(out)) {
 		l = strings.TrimSpace(l)
@@ -71,14 +72,14 @@ func TestMicroBenchmarks(t *testing.T) {
 			t.Errorf("benchmark line without B/op and allocs/op: %s", l)
 			continue
 		}
-		if throughput := m[2] != ""; throughput != strings.HasPrefix(m[1], "BenchmarkFingerprint32/") {
+		if throughput := m[3] != ""; m[2] != "" && throughput != strings.HasPrefix(m[1], "BenchmarkFingerprint32/") {
 			t.Errorf("%s: reports throughput: %v", m[1], throughput)
 		}
 		// Ringpop's ring allocates on each lookup and ringcompat's Lookup does not, which tells the
 		// two rings' benchmarks apart.
 		if base, _, _ := strings.Cut(m[1], "/"); base == "BenchmarkRingcompatLookup" || base == "BenchmarkHashringLookup" {
-			if allocates := m[3] != "0"; allocates != (base == "BenchmarkHashringLookup") {
-				t.Errorf("%s: %s allocs/op: it runs the other ring", m[1], m[3])
+			if allocates := m[4] != "0"; allocates != (base == "BenchmarkHashringLookup") {
+				t.Errorf("%s: %s allocs/op: it runs the other ring", m[1], m[4])
 			}
 		}
 		got = append(got, m[1])
