@@ -296,9 +296,26 @@ func (d *Data) CrossCheck() (server, pods float64, err error) {
 		return 0, 0, err
 	}
 	for _, counts := range d.writeTotals() {
-		pods += interpolate(counts, to) - interpolate(counts, from)
+		pods += interpolate(counts, to) - d.atRest(counts, from)
 	}
 	return server, pods, nil
+}
+
+// atRest returns the number of writes at t, when the group was at rest: the last count before it
+// plus the session renewals since. Interpolating would move part of the burst of writes with
+// which a pod hands its shards over after t to the time before.
+func (d *Data) atRest(counts []total, t int64) float64 {
+	if t <= counts[0].at {
+		return float64(counts[0].n)
+	}
+	last := counts[0]
+	for _, c := range counts {
+		if c.at > t {
+			return min(float64(c.n), float64(last.n)+float64(t-last.at)/float64(d.RetryPeriod))
+		}
+		last = c
+	}
+	return float64(last.n)
 }
 
 // ServerWrites returns the API server's count of the writes to Leases in the run window, from one
