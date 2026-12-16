@@ -5,6 +5,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -51,7 +52,7 @@ func writeSet(t *testing.T, name string, files map[string]string) string {
 func runReport(t *testing.T, dir string) (code int, stderr, summary string) {
 	t.Helper()
 	var b strings.Builder
-	code = run([]string{dir}, &b)
+	code = run([]string{dir}, io.Discard, &b)
 	data, err := os.ReadFile(filepath.Join(dir, "summary.md")) //nolint:gosec // G304: a file this test wrote
 	if err != nil && code == 0 {
 		t.Fatalf("benchreport exits 0 without a summary: %v", err)
