@@ -1,0 +1,10 @@
+# The membership settings a configuration differs in: global.membership.provider, .tenure.kind and
+# .tenure.placement. Upstream Temporal knows none of them and runs on Ringpop.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: membership
+data:
+  MEMBERSHIP_PROVIDER: ringpop
+  TENURE_KIND: ""
+  TENURE_PLACEMENT: ""

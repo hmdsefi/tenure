@@ -1,0 +1,71 @@
+# The database of one run: it lives and dies with the pod. run.sh applies what is labelled
+# stage=database first and waits for the schema, because servers without one fail.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgresql
+  labels: {stage: database}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: postgresql}
+  template:
+    metadata:
+      labels: {app: postgresql}
+    spec:
+      nodeSelector: {tenure-bench: driver}
+      containers:
+        - name: postgresql
+          image: postgres:18.6
+          args: ["-c", "max_connections=500"]
+          env:
+            - {name: POSTGRES_USER, value: temporal}
+            - {name: POSTGRES_PASSWORD, value: temporal}
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "temporal"]
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/postgresql}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgresql
+  labels: {stage: database}
+spec:
+  selector: {app: postgresql}
+  ports:
+    - port: 5432
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: temporal-schema
+  labels: {stage: database}
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      nodeSelector: {tenure-bench: driver}
+      containers:
+        - name: schema
+          image: __TEMPORAL_IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -e
+              t="temporal-sql-tool --ep postgresql -p 5432 -u temporal --pw temporal --pl postgres12"
+              $t --db temporal create
+              $t --db temporal setup-schema -v 0.0
+              $t --db temporal update-schema -d /etc/temporal/schema/postgresql/v12/temporal/versioned
+              $t --db temporal_visibility create
+              $t --db temporal_visibility setup-schema -v 0.0
+              $t --db temporal_visibility update-schema -d /etc/temporal/schema/postgresql/v12/visibility/versioned

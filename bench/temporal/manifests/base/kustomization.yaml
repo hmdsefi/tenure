@@ -1,0 +1,10 @@
+# The Temporal cluster of every E4 configuration. The overlays change the three settings of the
+# ConfigMap membership and nothing else; run.sh fills in the images and sizes.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - rbac.yaml
+  - membership.yaml
+  - config.yaml
+  - postgresql.yaml
+  - temporal.yaml

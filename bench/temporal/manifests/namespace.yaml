@@ -1,0 +1,17 @@
+# The Temporal namespace the load runs in. run.sh fills in the image and waits for it before it
+# starts the load.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: namespace
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      nodeSelector: {tenure-bench: driver}
+      containers:
+        - name: temporal
+          image: __CLI_IMAGE__
+          imagePullPolicy: IfNotPresent
+          args: ["operator", "namespace", "create", "--namespace", "default", "--retention", "24h", "--address", "temporal-frontend:7233"]
