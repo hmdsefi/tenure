@@ -2,7 +2,9 @@ name: bench
 
 # The micro benchmarks of the bench module on the self-hosted tenure-bench runner (fixed
 # hardware, performance governor): every week, for every release tag and by hand. Its micro
-# artifact holds the raw results a published result set is made from.
+# artifact holds the raw results and the env.json a published E1 set is made from, and its
+# placement artifact those of an E2 set. Once bench/budgets.json exists, a benchmark over its budget
+# fails the run.
 on:
   schedule:
     - cron: '41 2 * * 1' # 02:41 UTC, every Monday
@@ -49,7 +51,24 @@ jobs:
         run: |
           set -o pipefail
           go -C bench test -tags purego -run '^$' -bench . -benchmem -count 10 ./ | tee "$RUNNER_TEMP/micro/micro-purego.txt"
+      - name: env.json of the micro benchmarks
+        run: >
+          go -C bench run ./cmd/benchenv -set "runner=$RUNNER_NAME"
+          -command "go -C bench test -run '^$' -bench . -benchmem -count 10 ./"
+          -command "go -C bench test -tags purego -run '^$' -bench . -benchmem -count 10 ./"
+          "$RUNNER_TEMP/micro"
       - uses: actions/upload-artifact@v7
         with:
           name: micro
           path: ${{ runner.temp }}/micro
+      - name: placement statistics
+        run: |
+          go -C bench run ./cmd/placement -out "$RUNNER_TEMP/placement"
+          go -C bench run ./cmd/benchenv -set "runner=$RUNNER_NAME" -command 'go -C bench run ./cmd/placement -out <dir>' "$RUNNER_TEMP/placement"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: placement
+          path: ${{ runner.temp }}/placement
+      - name: budgets against the baseline
+        if: hashFiles('bench/budgets.json') != ''
+        run: go -C bench run ./cmd/benchreport budget baseline/micro.txt "$RUNNER_TEMP/micro/micro.txt" budgets.json

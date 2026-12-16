@@ -82,19 +82,24 @@ var summarizers = map[string]func(*resultSet) (*summary, error){
 
 // report checks the result set in dir and writes its summary.md.
 func report(dir string) error {
+	text, _, err := summaryOf(dir)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "summary.md"), text, 0o644) //nolint:gosec // G306: a file to publish
+}
+
+// summaryOf checks the result set in dir and returns the text of its summary.md.
+func summaryOf(dir string) ([]byte, *resultSet, error) {
 	set, err := open(dir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	summarize, ok := summarizers[set.kind]
-	if !ok {
-		return fmt.Errorf("%s: no summary for environment %s yet", dir, set.kind)
-	}
-	s, err := summarize(set)
+	s, err := summarizers[set.kind](set) // open has checked that the kind is one of them
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	return os.WriteFile(filepath.Join(dir, "summary.md"), s.markdown(set), 0o644) //nolint:gosec // G306: a file to publish
+	return s.markdown(set), set, nil
 }
 
 var setName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})-(e[1-4])-[a-z0-9-]+$`)
