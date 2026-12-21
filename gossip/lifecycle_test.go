@@ -26,9 +26,10 @@ import (
 
 // TestOwnAddressForms checks each form of a seed that is the member's own address when gossip
 // listens on every address: a loopback address with the bound port, the advertised address, a
-// seed with a node name, and a seed without a port. Join founds a cluster without contacting it.
+// seed with a node name, a seed without a port, and a host name that resolves to loopback
+// addresses. Join founds a cluster without contacting it.
 func TestOwnAddressForms(t *testing.T) {
-	for _, form := range []string{"loopback", "advertised", "named", "portless"} {
+	for _, form := range []string{"loopback", "advertised", "named", "portless", "hostname"} {
 		t.Run(form, func(t *testing.T) {
 			bind, adv := freePort(t), freePort(t)
 			seed := map[string]string{
@@ -36,6 +37,7 @@ func TestOwnAddressForms(t *testing.T) {
 				"advertised": net.JoinHostPort("127.0.0.1", strconv.Itoa(adv)),
 				"named":      "m0/" + net.JoinHostPort("127.0.0.1", strconv.Itoa(bind)),
 				"portless":   "127.0.0.1",
+				"hostname":   net.JoinHostPort("localhost", strconv.Itoa(bind)),
 			}[form]
 			rec := newRecorder(slog.LevelDebug)
 			cfg := testConfig(seed)

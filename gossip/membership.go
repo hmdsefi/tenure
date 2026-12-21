@@ -134,9 +134,14 @@ func newMembership(cfg Config, conf *memberlist.Config) *Membership {
 //
 // Join tries every seed but its own address, and tries again every RetryInterval until one
 // answers or ctx ends; then it returns an error that wraps ctx.Err(), stops gossip and may be
-// called again. When Seeds also lists the member's own address, one attempt that reaches no
-// other seed founds a cluster instead. A seed that is this member's own bound or advertised
-// address, as an IP address and port, is never contacted.
+// called again. An attempt resolves each host name in Seeds and contacts all the addresses at
+// once. It ends once every address has answered or failed, or memberlist's ProbeTimeout (500ms
+// with LAN) after the first answer, whichever comes first, so an address that never answers
+// holds the view back by at most that long when another one answers; a late answer still shows
+// in a later view. When Seeds also lists the member's own address, or a host name in
+// Seeds resolves to it, one attempt that reaches no other address founds a cluster instead. A
+// seed or resolved address that is this member's own bound or advertised address, as an IP
+// address and port, is never contacted.
 func (m *Membership) Join(ctx context.Context, self core.Member) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -246,14 +251,16 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 	r.list, r.addr = list, addr
 	m.mu.Unlock()
 
-	seeds, hadOwn := otherSeeds(m.cfg.Seeds, c.BindAddr, c.BindPort, list.LocalNode())
+	bindIP, local := net.ParseIP(c.BindAddr), list.LocalNode()
+	seeds, hadOwn := otherSeeds(m.cfg.Seeds, c.BindAddr, c.BindPort, local)
 	r.seeds = seeds
 	if len(seeds) == 0 {
 		return nil
 	}
+	own := func(addr string) bool { return isOwn(addr, bindIP, c.BindPort, local) }
 	var last error
 	for {
-		n, err := joinOnce(ctx, list, seeds)
+		n, resolvedOwn, err := joinFirst(ctx, list, seeds, c.BindPort, c.ProbeTimeout, own)
 		switch {
 		case err == nil:
 			m.log.Debug("gossip: joined", "contacted", n)
@@ -265,7 +272,7 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 			return fmt.Errorf("gossip: join: no seed reachable: %w; last error: %s", ctx.Err(), errText(last))
 		}
 		last = err
-		if hadOwn {
+		if hadOwn || resolvedOwn {
 			m.log.Debug("gossip: no other seed reachable; founding a cluster", "err", err)
 			return nil
 		}
@@ -279,22 +286,172 @@ func (m *Membership) start(ctx context.Context, r *run) error {
 }
 
 // errText returns the text of err on one line. memberlist's Join returns a multierror, whose text
-// lists one error per line after a count; errText joins those errors with "; " instead.
+// lists one error per line after a count, and joinFirst joins errors with newlines; errText joins
+// the errors of either with "; " instead.
 func errText(err error) string {
-	var me interface{ WrappedErrors() []error }
-	if !errors.As(err, &me) || len(me.WrappedErrors()) == 0 {
-		return err.Error()
-	}
-	texts := make([]string, len(me.WrappedErrors()))
-	for i, e := range me.WrappedErrors() {
-		texts[i] = e.Error()
+	texts := make([]string, 0, 1)
+	for _, e := range flatten(err) {
+		texts = append(texts, e.Error())
 	}
 	return strings.Join(texts, "; ")
 }
 
+// flatten returns the errors that err joins, recursively: the wrapped errors of a memberlist
+// multierror and of errors.Join. Any other error is returned alone.
+func flatten(err error) []error {
+	var errs []error
+	switch e := err.(type) {
+	case interface{ WrappedErrors() []error }:
+		errs = e.WrappedErrors()
+	case interface{ Unwrap() []error }:
+		errs = e.Unwrap()
+	}
+	if len(errs) == 0 {
+		return []error{err}
+	}
+	var out []error
+	for _, e := range errs {
+		out = append(out, flatten(e)...)
+	}
+	return out
+}
+
+// joinFirst makes one join attempt through seeds: it resolves each host name among them, leaves
+// out the addresses own reports as the member's own, and joins through every other address at
+// once, each with its own call of list.Join. It returns once an address has answered and every
+// other one has answered or failed, or wait after the first answer, whichever comes first; once
+// every address has failed; or when ctx ends before any answers. n is the number of addresses
+// that answered by then, and resolvedOwn reports whether a host name resolved to an address own
+// reports. err is nil when an address answered; otherwise it joins memberlist's errors, those of
+// the seeds that did not resolve first, in the order of seeds, or it is ctx.Err().
+//
+// memberlist's Join contacts the addresses one after the other and returns only once each has
+// answered or failed, which takes up to TCPTimeout (10s with LAN) for an address whose host is
+// gone. Joining through each address at once keeps such an address from holding back the view
+// that the others give. Joins still running when joinFirst returns go on in the background
+// until TCPTimeout: what they merge shows in later views, and their events change nothing once
+// the run stops.
+func joinFirst(ctx context.Context, list *memberlist.Memberlist, seeds []string, port int, wait time.Duration, own func(string) bool) (n int, resolvedOwn bool, err error) {
+	type target struct {
+		addr string
+		err  error
+	}
+	var targets []target
+	for _, s := range seeds {
+		addrs, err := resolveSeed(ctx, s, port)
+		if err != nil {
+			targets = append(targets, target{err: fmt.Errorf("failed to resolve %s: %v", s, err)})
+			continue
+		}
+		for _, a := range addrs {
+			if own(a) {
+				resolvedOwn = true
+				continue
+			}
+			targets = append(targets, target{addr: a})
+		}
+	}
+	type result struct {
+		i   int
+		err error
+	}
+	results := make(chan result, len(targets))
+	pending := 0
+	for i, t := range targets {
+		if t.err != nil {
+			continue
+		}
+		pending++
+		go func() {
+			_, err := list.Join([]string{t.addr})
+			results <- result{i, err}
+		}()
+	}
+	var timer *time.Timer
+	var waited <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for ; pending > 0; pending-- {
+		select {
+		case r := <-results:
+			if r.err != nil {
+				targets[r.i].err = r.err
+				continue
+			}
+			n++
+			if timer == nil {
+				timer = time.NewTimer(wait)
+				waited = timer.C
+			}
+		case <-waited:
+			return n, resolvedOwn, nil
+		case <-ctx.Done():
+			if n > 0 {
+				return n, resolvedOwn, nil
+			}
+			return 0, resolvedOwn, ctx.Err()
+		}
+	}
+	if n > 0 {
+		return n, resolvedOwn, nil
+	}
+	var errs []error
+	for _, t := range targets {
+		if t.err != nil {
+			errs = append(errs, flatten(t.err)...)
+		}
+	}
+	if len(errs) == 0 {
+		errs = append(errs, errors.New("no address to join but the member's own"))
+	}
+	return 0, resolvedOwn, errors.Join(errs...)
+}
+
+// resolveSeed returns the addresses of seed in the forms memberlist's Join takes, with seed's
+// node name, if any, before each. A seed whose host is an IP address, or that does not parse as
+// memberlist parses it, is returned unchanged, for memberlist to contact or reject. A host name
+// is looked up, and each of its IP addresses gets seed's port, or port when seed has none.
+func resolveSeed(ctx context.Context, seed string, port int) ([]string, error) {
+	name, hostPort := "", seed
+	if i := strings.Index(seed, "/"); i > 0 {
+		name, hostPort = seed[:i+1], seed[i+1:]
+	}
+	host, p, err := net.SplitHostPort(withPort(hostPort, port))
+	if err != nil || net.ParseIP(host) != nil {
+		return []string{seed}, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]string, len(ips))
+	for i, ip := range ips {
+		addrs[i] = name + net.JoinHostPort(ip.IP.String(), p)
+	}
+	return addrs, nil
+}
+
+// withPort returns s with port appended when s has no port, as memberlist adds its default port:
+// a bracketed IPv6 address has a port after its closing bracket, and anything else has a port
+// when it holds exactly one colon.
+func withPort(s string, port int) string {
+	if strings.LastIndex(s, "[") == 0 {
+		if strings.LastIndex(s, ":") > strings.LastIndex(s, "]") {
+			return s
+		}
+	} else if strings.Count(s, ":") == 1 {
+		return s
+	}
+	return net.JoinHostPort(strings.Trim(s, "[]"), strconv.Itoa(port))
+}
+
 // joinOnce calls list.Join(seeds) and returns its result, or ctx.Err() when ctx ends first. A
 // Join that ctx interrupts goes on in the background until memberlist's TCPTimeout; its result is
-// dropped, and its events change nothing once the run stops.
+// dropped, and its events change nothing once the run stops. The rejoin loop uses it: it has no
+// view to hold back, and contacting the addresses one after the other spreads its load.
 func joinOnce(ctx context.Context, list *memberlist.Memberlist, seeds []string) (int, error) {
 	type result struct {
 		n   int
@@ -342,7 +499,8 @@ func (r *run) rejoin(list *memberlist.Memberlist, every time.Duration) {
 // the own address when it is an IP address and port equal to the bound address, or to the
 // advertised address of local; a seed without a port has the bound port, as memberlist gives it.
 // When gossip is bound to every address, a loopback address with the bound port is also the own
-// address. Host names are not resolved, so a seed that names this host is contacted.
+// address. Host names are not resolved here: joinFirst resolves them at each attempt and leaves
+// out the addresses isOwn reports.
 func otherSeeds(seeds []string, bindHost string, bindPort int, local *memberlist.Node) (others []string, hadOwn bool) {
 	bindIP := net.ParseIP(bindHost)
 	for _, s := range seeds {
