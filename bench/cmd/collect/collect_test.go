@@ -255,6 +255,15 @@ func TestCollectStartsAtChange(t *testing.T) {
 	if d := time.Duration(end - at); d < 690*time.Millisecond {
 		t.Errorf("the run took %v from the change, want at least 700 ms", d)
 	}
+
+	c = g.testCollector(t)
+	c.least = 1500 * time.Millisecond
+	if at, end, err = c.run(t.Context(), func(context.Context) error { trigger(t, c.out); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Duration(end - at); d < c.least || d > c.least+300*time.Millisecond {
+		t.Errorf("a run of at least 1.5 s took %v", d)
+	}
 }
 
 // TestWatchGeneration checks that a change of a workload is seen when its generation grows, and

@@ -1,15 +1,19 @@
 // Copyright 2026 Hamed Yousefi
 // SPDX-License-Identifier: MPL-2.0
 
-// Command collect observes one run of environment E3 from inside the cluster and writes its raw
-// files, in the formats of package bench/internal/e3. bench/e3/run.sh runs it in a pod on
-// prober's node and talks to it through kubectl exec, with the other subcommands.
+// Command collect observes one run of environment E3 or E4 from inside the cluster and writes its
+// raw files, in the formats of packages bench/internal/e3 and e4. bench/e3/run.sh and
+// bench/temporal/run.sh run it in a pod and talk to it through kubectl exec, with the other
+// subcommands.
 //
-//	collect run [flags]     observe a run; see below
+//	collect run [flags]     observe a run of benchsvc (E3); see below
+//	collect temporal [flags]  observe a run of Temporal (E4); see below
 //	collect now             print this node's clock in nanoseconds since the Unix epoch
 //	collect wait <mark>     wait until the running collect has reached a mark: converged, ended or done
 //	collect trigger         say that the change is about to be made, and print the clock
 //	collect fetch           write the files of the run to standard output as a tar archive
+//	collect load            sample the counts of the load generator of E4 every second
+//	collect cat <file>      write one file of the output directory to standard output
 //	collect clock           serve this node's clock at /clock on port 8080
 //
 // "collect run" follows the pods labelled app=benchsvc of its namespace: their appearance and
@@ -25,6 +29,16 @@
 // measures the clocks again, writes the files, run.json last, reaches the mark done, and stays up
 // until it is stopped. A run in which a container restarted fails, because the output of the
 // container before is lost.
+//
+// "collect temporal" does the same for the pods of Temporal's history service, labelled
+// app=temporal-history: from the instrumentation lines in their output it follows which host has
+// each shard and every host's ring. The service has converged when every shard has a host and all
+// hosts have the same ring. After a rolling update or a scale-up it waits for the rollout of the
+// Deployment temporal-history, after a crash for 60 s, then until the service has converged, and
+// then 60 s more; the run lasts at least as long as the load ran before it, so that the windows
+// before and during the change can be compared. It measures the nodes' clocks through the pods
+// labelled app=clock, and takes the start of each workflow from the debug output of the load
+// generator, the container scenario of the pod labelled app=load.
 package main
 
 import (
@@ -46,6 +60,7 @@ import (
 	"time"
 
 	"github.com/hmdsefi/tenure/bench/internal/e3"
+	"github.com/hmdsefi/tenure/bench/internal/e4"
 	"github.com/hmdsefi/tenure/core"
 )
 
@@ -70,7 +85,7 @@ func main() {
 // command runs the subcommand args names.
 func command(ctx context.Context, args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("want a subcommand: run, now, wait, trigger, fetch or clock")
+		return errors.New("want a subcommand: run, temporal, now, wait, trigger, fetch, load, cat or clock")
 	}
 	flags := flag.NewFlagSet("collect "+args[0], flag.ContinueOnError)
 	out := flags.String("out", "/out", "directory of the run's files")
@@ -85,10 +100,40 @@ func command(ctx context.Context, args []string, stdout io.Writer) error {
 		flags.IntVar(&r.Replicas, "replicas", 3, "number of replicas before the trigger")
 		flags.StringVar(&workload, "workload", "", "deployment/<name> or statefulset/<name> whose rollout to wait for")
 	}
+	var tr e4.Run
+	if args[0] == "temporal" {
+		flags.StringVar(&tr.Experiment, "experiment", "", "name of the experiment")
+		flags.StringVar(&tr.Configuration, "configuration", "", "name of the configuration")
+		flags.IntVar(&tr.HistoryShards, "history-shards", 0, "number of history shards")
+		flags.IntVar(&tr.HistoryHosts, "history-hosts", 0, "number of history hosts before the trigger")
+		flags.IntVar(&tr.Repetition, "repetition", 1, "number of the repetition")
+		flags.Float64Var(&tr.Rate, "rate", 0, "workflows the load starts per second")
+		flags.TextVar(&tr.Before, "before", e3.Duration(5*time.Minute), "how long the load runs before the trigger")
+	}
+	result := flags.String("result", "/out/result.json", "load: the result file of the load generator")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
 	}
 	switch args[0] {
+	case "temporal":
+		if !slices.Contains(e4.Experiments, tr.Experiment) || !slices.Contains(e4.Configurations, tr.Configuration) || tr.HistoryShards < 1 {
+			return fmt.Errorf("unknown experiment %q or configuration %q, or no history shards", tr.Experiment, tr.Configuration)
+		}
+		if err := observeTemporal(ctx, tr, *out); err != nil {
+			return err
+		}
+		<-ctx.Done() // the container must run for kubectl exec to reach its files
+		return nil
+	case "load":
+		return sampleLoad(ctx, *result, *out, loadPeriod)
+	case "cat":
+		f, err := os.Open(filepath.Join(*out, filepath.Base(flags.Arg(0)))) //nolint:gosec // G703: a file of the directory the user names
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		_, err = io.Copy(stdout, f)
+		return err
 	case "run":
 		if !slices.Contains(e3.Experiments, r.Experiment) {
 			return fmt.Errorf("unknown experiment %q", r.Experiment)
@@ -153,10 +198,15 @@ func waitForFile(ctx context.Context, path string) bool {
 	}
 }
 
-// fetch writes the result files of dir to w as a tar archive.
+// fetch writes the result files of dir to w as a tar archive: those of E4 when there is one, and
+// otherwise those of E3.
 func fetch(dir string, w io.Writer) error {
 	t := tar.NewWriter(w)
-	for _, name := range []string{e3.RunFile, e3.ProbesFile, e3.ShardsFile, e3.EventsFile, e3.WritesFile, e3.TablesFile} {
+	names := []string{e3.RunFile, e3.ProbesFile, e3.ShardsFile, e3.EventsFile, e3.WritesFile, e3.TablesFile}
+	if _, err := os.Stat(filepath.Join(dir, e4.TemporalFile)); err == nil { //nolint:gosec // G703: the directory the user names
+		names = []string{e3.RunFile, e4.TemporalFile, e4.StartsFile}
+	}
+	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G304: the directory the user names
 		if err != nil {
 			return err

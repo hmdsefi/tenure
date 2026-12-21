@@ -1,0 +1,15 @@
+# The fork on tenure membership in Kubernetes Leases, with rendezvous placement.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: membership
+      data:
+        MEMBERSHIP_PROVIDER: tenure
+        TENURE_KIND: kubernetes
+        TENURE_PLACEMENT: rendezvous

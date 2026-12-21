@@ -1,0 +1,15 @@
+# Upstream Temporal on Ringpop.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - patch: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: membership
+      data:
+        MEMBERSHIP_PROVIDER: ringpop
+        TENURE_KIND: ""
+        TENURE_PLACEMENT: ""

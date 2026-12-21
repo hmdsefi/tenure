@@ -1,0 +1,38 @@
+# The load: Omes starts workflows of one no-op activity each at a constant rate, its Go worker runs
+# them, and collect samples Omes's counts every second. Omes's debug output says when it set out to
+# start each workflow. Nothing restarts: a load that ends early makes the run invalid. run.sh fills
+# in the images and the rate.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load
+  labels: {app: load}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  nodeSelector: {tenure-bench: driver}
+  securityContext: {fsGroup: 65532}
+  volumes:
+    - name: out
+      emptyDir: {}
+  containers:
+    - name: worker
+      image: __OMES_IMAGE__
+      imagePullPolicy: IfNotPresent
+      args: ["--scenario", "workflow_with_single_noop_activity", "--run-id", "e4", "--server-address", "temporal-frontend:7233"]
+    - name: scenario
+      image: __OMES_IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: ["/app/temporal-omes", "run-scenario", "--scenario", "workflow_with_single_noop_activity", "--run-id", "e4",
+                "--server-address", "temporal-frontend:7233", "--connect-timeout", "2m", "--duration", "2h",
+                "--max-iterations-per-second", "__RATE__", "--max-concurrent", "10000", "--continue-on-iteration-failure",
+                "--export-result-file", "/out/result.json", "--export-result-interval", "1s",
+                "--log-level", "debug", "--log-encoding", "json"]
+      volumeMounts:
+        - {name: out, mountPath: /out}
+    - name: sampler
+      image: __BENCH_IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: ["/collect", "load"]
+      volumeMounts:
+        - {name: out, mountPath: /out}
