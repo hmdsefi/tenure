@@ -405,8 +405,8 @@ jobs:
           go -C postgres test -race -count=1 -v ./... 2>&1 | tee "$RUNNER_TEMP/postgres-test.log"
       - name: no postgres test skipped
         # The only skips allowed are the storetest cases that need Advance or SetWall, which a
-        # real server's clock cannot offer, or tenure.Watcher, which the Store does not implement,
-        # and membershiptest's Propagation/Estimate and LeaveAt/Set, as Members neither estimates
+        # real server's clock cannot offer, or tenure.Watcher or tenure.SlotWatcher, which the
+        # Store does not implement, and membershiptest's Propagation/Estimate and LeaveAt/Set, as Members neither estimates
         # nor schedules a leave.
         # go test -v names the test before each line it logs, so a skip message belongs to the
         # last test named.
@@ -415,6 +415,7 @@ jobs:
             /^ *=== (RUN|NAME|CONT|PAUSE) / { current = $3 }
             /: storetest: fixture has no (Advance|SetWall)$/ { allowed[current] = 1 }
             /: storetest: store does not implement tenure\.Watcher$/ { allowed[current] = 1 }
+            /: storetest: store does not implement tenure\.SlotWatcher$/ { allowed[current] = 1 }
             /: membershiptest: membership does not implement tenure\.PropagationEstimator$/ { allowed[current] = 1 }
             /: membershiptest: membership does not implement tenure\.LeaveScheduler$/ { allowed[current] = 1 }
             /^ *--- SKIP: / && !allowed[$3] { print "unexpected skip: " $0; bad = 1 }

@@ -18,6 +18,10 @@ import (
 // errWatchClosed is the error the watcher reports when a Watch channel closes before Leave.
 var errWatchClosed = errors.New("tenure: watch channel closed")
 
+// errSlotWatchEnded is the error the node reports when a channel of the store's WatchSlots
+// closes before the node stops.
+var errSlotWatchEnded = errors.New("tenure: slot watch ended")
+
 // errSourceStale is the error of router.stale when the Router's Membership reports itself stale.
 var errSourceStale = errors.New("tenure: membership reports stale")
 
@@ -333,7 +337,8 @@ type slotsWaiter struct {
 }
 
 // refresher reads the slot data of a SlotStore and hands it to the merger (RUN-210). It reads
-// every RetryPeriod after the start of the previous read, at once for each request, and again
+// every RetryPeriod after the start of the previous read, at once for each request (the loop's
+// after a slot result, the slot watch's after a change, RUN-215, and SetSlots's), and again
 // at once when a read started before the merger's floor. One read is in flight at a time, under
 // one of the executor's permits, with a context bounded by RetryPeriod. A failed read is
 // reported and changes nothing: the merger keeps the data it has.
@@ -453,6 +458,50 @@ func (r *refresher) read() (res slotsRead, again, ok bool) {
 	}
 	version, stale := n.merge.slots(stamp, count, holders)
 	return slotsRead{version: version}, stale, true
+}
+
+// watchSlots is the slot-watch goroutine (RUN-215). It calls WatchSlots once the session is open
+// and asks the refresher for a read at once, which covers the writes between Start's read and the
+// watch, and again for each value of the channel. After a failed call or a closed channel it
+// reports the failure, waits RetryPeriod, and calls WatchSlots again; the periodic reads go on
+// meanwhile. It ends when the internal context is done.
+func (n *Node) watchSlots(w SlotWatcher) {
+	for {
+		ch, err := w.WatchSlots(n.ctx)
+		if n.ctx.Err() != nil {
+			return
+		}
+		if err == nil && ch == nil {
+			err = errors.New("tenure: WatchSlots returned a nil channel")
+		}
+		if err == nil {
+			n.refresh.refresh()
+			if !n.followSlots(ch) {
+				return
+			}
+			err = errSlotWatchEnded
+		}
+		n.obs.callFailed(callResult{op: "WatchSlots", err: err})
+		if !n.pause() {
+			return
+		}
+	}
+}
+
+// followSlots asks the refresher for a read for each value of ch until ch is closed, and reports
+// whether the watch should start again: false when the internal context is done.
+func (n *Node) followSlots(ch <-chan struct{}) bool {
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return n.ctx.Err() == nil
+			}
+			n.refresh.refresh()
+		case <-n.ctx.Done():
+			return false
+		}
+	}
 }
 
 // readSlotData calls ss.Slots and fails for a negative count, which breaks the SlotStore

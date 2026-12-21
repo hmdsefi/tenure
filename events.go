@@ -151,11 +151,11 @@ const EventSlotCountMismatch EventKind = 25
 const EventRunReturned EventKind = 26
 
 // EventStoreFailed ("store.failed") is emitted when a call the node makes to the Store on its
-// own fails, or when the store's watch ends: Reason is the name of the Store method, such as
-// "Release" or "WatchHolders", Err is the error, and Space, Shard and Slot are the call's
-// space, shard and slot when the call has them. Failed Acquire and KeepAlive calls have their
-// own events, a ClaimSlot that finds no free slot is not a failure, and an error that Start or
-// Node.SetSlots returns emits no event.
+// own fails, or when one of the store's watches ends: Reason is the name of the Store method,
+// such as "Release", "WatchHolders" or "WatchSlots", Err is the error, and Space, Shard and
+// Slot are the call's space, shard and slot when the call has them. Failed Acquire and
+// KeepAlive calls have their own events, a ClaimSlot that finds no free slot is not a failure,
+// and an error that Start or Node.SetSlots returns emits no event.
 const EventStoreFailed EventKind = 27
 
 // EventMembershipFailed ("membership.failed") is emitted when a Watch, SetDraining or Leave

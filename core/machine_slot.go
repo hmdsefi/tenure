@@ -353,7 +353,18 @@ func (m *Machine) trackVacancy() {
 			m.endVacancy(s)
 		case !m.slot.vacancy[s].streak:
 			m.slot.vacancy[s] = vacancy{streak: true, since: m.view.appliedAt}
+			m.claimFreedSlot()
 		}
+	}
+}
+
+// claimFreedSlot makes a standby's next ClaimSlot go in this step, because the view just applied shows a
+// slot vacant that the views before it did not: its holder has released it, or its session has ended
+// (MCH-610). Each slot frees once per streak, so the claims this adds come one per freed slot, not one per
+// view. A member that may not claim now, being not live or draining, claims in the first step it may.
+func (m *Machine) claimFreedSlot() {
+	if m.status.Slot < 0 {
+		m.slot.claimAt = min(m.slot.claimAt, m.status.Now)
 	}
 }
 

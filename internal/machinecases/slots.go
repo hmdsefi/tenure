@@ -89,8 +89,9 @@ func slotCases() []Case {
 		},
 		{
 			// A standby in a full group claims on the retry cadence. The view that shows the slot
-			// vacant does not bring the claim forward; the answer to the claim at @2.2 gives the
-			// member slot 0 at @3.2, and the slot's shard is acquired at once.
+			// vacant brings the next claim forward to @3, and the cadence counts from there; the
+			// answer to a claim gives the member slot 0 at @3.2, and the slot's shard is acquired at
+			// once.
 			ID:     "AT-MCH-31",
 			Config: C(S("s", 1)),
 			Steps: []Step{
@@ -100,7 +101,7 @@ func slotCases() []Case {
 				{Input: core.Tick{Now: Ms(2000)}, Want: want(Ms(2200), core.KeepAlive{})},
 				Renew(Ms(2100), Ms(2000), Ms(2200)),
 				{Input: core.Tick{Now: Ms(2200)}, Want: want(Ms(4000), core.ClaimSlot{})},
-				ViewAt(Ms(3000), Vs(2, []string{""}, "m1"), Ms(4000)),
+				ViewAt(Ms(3000), Vs(2, []string{""}, "m1"), Ms(4000), core.ClaimSlot{}),
 				{Input: core.SlotClaimed{Now: Ms(3200), Slot: 0}, Want: want(Ms(4000), core.Acquire{Space: "s"})},
 				Grant(Ms(3300), "s", 0, 7, Ms(12000), Ms(4000)),
 			},

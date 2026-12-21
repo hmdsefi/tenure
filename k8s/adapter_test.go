@@ -57,6 +57,13 @@ var adapterCalls = []struct {
 		}
 		return err
 	}},
+	{"WatchSlots", func(ctx context.Context, a *Adapter) error {
+		ch, err := a.WatchSlots(ctx)
+		if ch != nil {
+			return fmt.Errorf("WatchSlots = a channel, want nil with %w", err)
+		}
+		return err
+	}},
 	{"ClaimSlot", func(ctx context.Context, a *Adapter) error {
 		slot, err := a.ClaimSlot(ctx, "pod-0/1")
 		if slot != -1 {

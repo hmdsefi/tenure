@@ -26,7 +26,7 @@ const (
 // tenure.ErrNoSlot. Otherwise it claims the lowest slot below the count that has no record or a
 // holder whose session is not live, or returns -1 and tenure.ErrNoSlot when there is none. It
 // returns tenure.ErrSessionLost when holder has no live session. A slot write takes no record
-// version and is not delivered to watchers.
+// version and is not delivered to WatchHolders channels; each WatchSlots channel gets a value.
 func (s *Store) ClaimSlot(ctx context.Context, holder string) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return -1, err
@@ -57,6 +57,7 @@ func (s *Store) ClaimSlot(ctx context.Context, holder string) (int, error) {
 	for slot := range s.slotCount {
 		if s.slotFree(slot, now) {
 			s.slots[slot] = holder
+			s.slotsWritten()
 			return slot, nil
 		}
 	}
@@ -78,8 +79,9 @@ func (s *Store) ReleaseSlot(ctx context.Context, holder string, slot int) error 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.slots[slot] == holder {
+	if h, ok := s.slots[slot]; ok && h == holder {
 		delete(s.slots, slot)
+		s.slotsWritten()
 	}
 	return nil
 }
@@ -120,6 +122,7 @@ func (s *Store) SetSlots(ctx context.Context, count int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.slotCount = count
+	s.slotsWritten()
 	return nil
 }
 

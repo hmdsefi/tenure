@@ -1,8 +1,8 @@
 // Copyright 2026 Hamed Yousefi
 // SPDX-License-Identifier: MPL-2.0
 
-// Package memstore is an in-memory tenure.Store, tenure.SlotStore and tenure.Watcher for tests,
-// local development and simulations.
+// Package memstore is an in-memory tenure.Store, tenure.SlotStore, tenure.SlotWatcher and
+// tenure.Watcher for tests, local development and simulations.
 //
 // A Store keeps everything in one process and takes its time from a Clock the caller supplies,
 // so a test can drive expiry and terms step by step. Takeover follows the store's own clock: a
@@ -16,7 +16,7 @@
 // grant, clear and deletion of an existing record takes the next value of one counter shared by
 // every record, so record versions go up by exactly 1 per write; slot writes take none. Every
 // such write reaches each open watch channel, or closes it when its buffer is full, before the
-// method that makes it returns. A call that returns an error has changed nothing, whatever the
+// method that makes it returns, and so does every slot write each open slot watch channel. A call that returns an error has changed nothing, whatever the
 // error.
 //
 // Every method takes one lock for the whole Store, so a Store is safe for concurrent use, also
@@ -38,8 +38,8 @@ import (
 	"github.com/hmdsefi/tenure/core"
 )
 
-// Store is an in-memory tenure.Store, tenure.SlotStore and tenure.Watcher. Create one with New;
-// the zero value is not usable.
+// Store is an in-memory tenure.Store, tenure.SlotStore, tenure.SlotWatcher and tenure.Watcher.
+// Create one with New; the zero value is not usable.
 type Store struct {
 	clock Clock
 
@@ -70,6 +70,9 @@ type Store struct {
 
 	// watchers holds the open WatchHolders channels in registration order.
 	watchers []*watcher
+
+	// slotWatchers holds the open WatchSlots channels in registration order.
+	slotWatchers []*slotWatcher
 }
 
 // session is one holder's session.
@@ -243,10 +246,15 @@ func (s *Store) CloseSession(ctx context.Context, holder string) error {
 			}
 		}
 	}
+	cleared := false
 	for slot, h := range s.slots {
 		if h == holder {
 			delete(s.slots, slot)
+			cleared = true
 		}
+	}
+	if cleared {
+		s.slotsWritten()
 	}
 	return nil
 }

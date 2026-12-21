@@ -832,6 +832,7 @@ type slotCounts struct {
 	slotLosses, slotLostRuns, retirements, slotStarts, drainedSlots                              int
 	marksSet, marksEndedByView, marksEndedByClaim, streaksOnLeaving, markMoves, markAcquires     int
 	vacantLosses, vacantLostRuns, vacantLossesAfterWait, vacantStops                             int
+	freedClaims                                                                                  int
 }
 
 // add adds the counts of o to c.
@@ -858,6 +859,7 @@ func (c *slotCounts) add(o slotCounts) {
 	c.vacantLostRuns += o.vacantLostRuns
 	c.vacantLossesAfterWait += o.vacantLossesAfterWait
 	c.vacantStops += o.vacantStops
+	c.freedClaims += o.freedClaims
 }
 
 // newSlotModel returns the slot model of a new machine for cfg, which keeps timing.
@@ -895,7 +897,7 @@ func viewApplies(prior core.Status, in core.ViewChanged) bool {
 // goes out after a loss, while closing, or in the step that starts closing, and CloseSession needs the
 // held slot -1: given up on the answer to an earlier ReleaseSlot, or lost in that step. A ClaimSlot, the
 // held slot's ReleaseSlot and each give-back repeat no sooner than RetryPeriod after the last, but a
-// member that has given up its slot may claim at once.
+// member that has given up its slot, or a standby whose view shows a slot newly vacant, may claim at once.
 func checkSlots(sm *slotModel, s propStep) error {
 	const rule = "slot rules (MCH-600 to MCH-680, MCH-310)"
 	const lost, closing = core.SessionStateLost, core.SessionStateClosing
@@ -915,11 +917,17 @@ func checkSlots(sm *slotModel, s propStep) error {
 	// gives up, if there is one. liveA is the step's one evaluation of live, in phase A.
 	endedAtB := prior.Session == lost || prior.Session == closing || prior.Session == core.SessionStateClosed || st.Session == lost
 	liveA := !endedAtB && st.Now < st.Deadline && st.Now < maxReading
-	vacantLoss := false
+	vacantLoss, early := false, false
 	if !endedAtB {
 		shownBefore := vac.shown
 		if isView {
-			c.marksEndedByView += vac.applyView(sm.applied, was, st.Now)
+			ended, freed := vac.applyView(sm.applied, was, st.Now)
+			c.marksEndedByView += ended
+			if freed && was == -1 {
+				// A view that frees a slot lets a standby claim at once (MCH-610).
+				early = sm.claimSent && st.Now < sm.claimAt+sm.retry
+				sm.claimSent = false
+			}
 		}
 		hA := h
 		r, isRelease := in.(core.SlotReleased)
@@ -1069,6 +1077,9 @@ func checkSlots(sm *slotModel, s propStep) error {
 			}
 			sm.claimSent, sm.claimAt = true, st.Now
 			c.claimsSent++
+			if early {
+				c.freedClaims++
+			}
 		case core.StartRun:
 			var key string
 			if a := s.m.Assignment(v.Space); v.Shard >= 0 && v.Shard < len(a) {
@@ -1203,15 +1214,16 @@ type vacancyStreak struct {
 }
 
 // applyView applies a view at the reading now to the streaks while the member holds held, and returns
-// how many marks it ended by showing their slot held.
-func (v *vacancyModel) applyView(view core.View, held int, now time.Duration) int {
+// how many marks it ended by showing their slot held, and whether it started a streak: a slot it shows
+// vacant that the views before it did not, which a standby claims at once (MCH-610).
+func (v *vacancyModel) applyView(view core.View, held int, now time.Duration) (int, bool) {
 	if len(v.streaks) > view.Slots {
 		v.streaks = v.streaks[:view.Slots]
 	}
 	for len(v.streaks) < view.Slots {
 		v.streaks = append(v.streaks, vacancyStreak{})
 	}
-	ended := 0
+	ended, freed := 0, false
 	for s, holder := range view.SlotHolders {
 		switch {
 		case holder != "" || s == held:
@@ -1219,10 +1231,10 @@ func (v *vacancyModel) applyView(view core.View, held int, now time.Duration) in
 				ended++
 			}
 		default:
-			v.start(s, now, view)
+			freed = v.start(s, now, view) || freed
 		}
 	}
-	return ended
+	return ended, freed
 }
 
 // start starts a streak of slot s at the reading at if view shows it vacant and it has none, and reports

@@ -68,7 +68,8 @@ type callResult struct {
 	act core.Action
 
 	// op and space name a call that runs no machine action, for the observer: op is "Holdings",
-	// with the space read, or "WatchHolders" for the store watch (RUN-170).
+	// with the space read, "WatchHolders" for the store watch (RUN-170), or "WatchSlots" for the
+	// slot watch (RUN-215).
 	op, space string
 
 	// inputs are RUN-150's machine inputs for the outcome, with Now 0: the loop sets Now when

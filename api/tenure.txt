@@ -329,13 +329,13 @@ const EventSlotStandby EventKind = 23
     as a standby.
 
 const EventStoreFailed EventKind = 27
-    EventStoreFailed ("store.failed") is emitted when a call the node makes to
-    the Store on its own fails, or when the store's watch ends: Reason is the
-    name of the Store method, such as "Release" or "WatchHolders", Err is the
-    error, and Space, Shard and Slot are the call's space, shard and slot when
-    the call has them. Failed Acquire and KeepAlive calls have their own events,
-    a ClaimSlot that finds no free slot is not a failure, and an error that
-    Start or Node.SetSlots returns emits no event.
+    EventStoreFailed ("store.failed") is emitted when a call the node makes
+    to the Store on its own fails, or when one of the store's watches ends:
+    Reason is the name of the Store method, such as "Release", "WatchHolders"
+    or "WatchSlots", Err is the error, and Space, Shard and Slot are the call's
+    space, shard and slot when the call has them. Failed Acquire and KeepAlive
+    calls have their own events, a ClaimSlot that finds no free slot is not a
+    failure, and an error that Start or Node.SetSlots returns emits no event.
 
 const EventViewChanged EventKind = 1
     EventViewChanged ("view.changed") is emitted when the node takes a new
@@ -1089,6 +1089,22 @@ type SlotStore interface {
     the holder of one slot; the holder counts only while its session is live.
     The slot count belongs to the whole group.
 
+type SlotWatcher interface {
+	// WatchSlots returns a channel that receives a value after each write to a slot record or to
+	// the slot count committed after WatchSlots returns, such as a claim that takes a slot, a
+	// ReleaseSlot or CloseSession that clears one, and a SetSlots. A Slots call made after the
+	// value is received shows that write, or a later state. Several writes may share one value,
+	// and a value may come with no change, so the channel needs no more than a buffer of one. A
+	// slot whose holder's session ends by time alone, with no write, need not send a value. When
+	// the store cannot deliver a value for every such write, it closes the channel instead. The
+	// channel is closed once ctx is done.
+	WatchSlots(ctx context.Context) (<-chan struct{}, error)
+}
+    SlotWatcher is implemented by a SlotStore that reports changes to its slot
+    data. A node whose store is a SlotWatcher reads the slots again as soon as
+    they change, so that a released slot finds its next holder, and the other
+    members route to it, without waiting for the next periodic read.
+
 type Space struct {
 	// Name identifies the space in the store and in routing. It is non-empty, contains neither
 	// "/" nor a zero byte, differs from the Name of every other space of the Config, and is none
@@ -1209,18 +1225,19 @@ type Store interface {
     A renewal that lands while such a takeover is in flight can keep the session
     live although the shard is taken; Confirm shows such a takeover.
 
-    Every method here and in SlotStore and Watcher returns ctx.Err() itself,
-    and changes nothing, when ctx is already done at the call. It then checks
-    its arguments in parameter order, with errors of the store's own; then,
-    if it needs the live session of holder, returns ErrSessionLost when that
-    session is not live; and only then returns a *HeldError or ErrNoSlot.
-    The argument checks reject at least an empty holder or space, a holder or
-    space that contains a zero byte, a space that contains "/", a negative shard
-    or slot, a term of 0 and a negative slot count; a store may reject more,
-    such as names its backend cannot hold. A call that fails an argument check,
-    or returns ErrSessionLost, a *HeldError or ErrNoSlot, changes nothing.
-    Any other error, such as a failed request or a context that ends during the
-    call, leaves the outcome unknown: the call may have taken effect.
+    Every method here and in SlotStore, SlotWatcher and Watcher returns
+    ctx.Err() itself, and changes nothing, when ctx is already done at the call.
+    It then checks its arguments in parameter order, with errors of the store's
+    own; then, if it needs the live session of holder, returns ErrSessionLost
+    when that session is not live; and only then returns a *HeldError or
+    ErrNoSlot. The argument checks reject at least an empty holder or space,
+    a holder or space that contains a zero byte, a space that contains "/",
+    a negative shard or slot, a term of 0 and a negative slot count; a store
+    may reject more, such as names its backend cannot hold. A call that fails
+    an argument check, or returns ErrSessionLost, a *HeldError or ErrNoSlot,
+    changes nothing. Any other error, such as a failed request or a context that
+    ends during the call, leaves the outcome unknown: the call may have taken
+    effect.
 
 type Table struct {
 	// Taken is when the snapshot was taken.

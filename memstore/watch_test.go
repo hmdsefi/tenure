@@ -21,7 +21,10 @@ import (
 	"github.com/hmdsefi/tenure/memstore"
 )
 
-var _ tenure.Watcher = (*memstore.Store)(nil)
+var (
+	_ tenure.Watcher     = (*memstore.Store)(nil)
+	_ tenure.SlotWatcher = (*memstore.Store)(nil)
+)
 
 // watch opens a watch channel on a context that never ends, so no goroutine is left behind.
 func watch(t *testing.T, s *memstore.Store) <-chan tenure.Holding {
