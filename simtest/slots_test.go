@@ -382,9 +382,11 @@ const (
 //   - AT-SIM-09 (activation, SIM-150): mi-r has no tenure record before A; at A it has exactly
 //     one tenure.boot, cause activate, whose holder is its holder at the end; it boots no more.
 //   - AT-SIM-41 (the handover, D16): mi's holder last claimed some slot k before D; at or after
-//     D the store records mi releasing slot k, then mi exits with cause drain; the first slot
-//     mi-r's holder claims is k, after that exit. Each shard of book is started once at or
-//     after Start, on the replacement of the member that ran it before Start.
+//     D the store records mi releasing slot k, and mi exits with cause drain after that; the
+//     first slot mi-r's holder claims is k, after the release: the view that shows k vacant
+//     brings mi-r's claim forward, so it may come before mi's exit. Each shard of book is
+//     started once at or after Start, on the replacement of the member that ran it before
+//     Start.
 //   - AT-SIM-19 (the view, SIM-270): no view lists mi-r before A; a view between A and D
 //     lists it as a member that holds no slot, the surge pod waiting as a standby (D16); from
 //     D on, slot k of the store's views is held by mi's holder, then by nobody, then by mi-r's
@@ -456,11 +458,14 @@ func activationErr(recs []kernel.Record, rep *world.Member, at kernel.Time) erro
 // handoverErr checks AT-SIM-41's slot clauses for old and its replacement rep, with old told to
 // drain at drain, and returns the slot handed over.
 func handoverErr(recs []kernel.Record, store kernel.NodeID, old, rep *world.Member, drain kernel.Time) (int, error) {
-	k, released, exited := "", kernel.Time(-1), false
+	k, released, exited, claimed := "", kernel.Time(-1), false, false
 	for _, r := range recs {
-		claimed := r.Node == store && r.Kind == kindSlot && attr(r, "op") == "claim" && attr(r, "result") == "claimed"
+		if exited && claimed {
+			break
+		}
+		claim := r.Node == store && r.Kind == kindSlot && attr(r, "op") == "claim" && attr(r, "result") == "claimed"
 		switch {
-		case claimed && attr(r, "holder") == old.Holder() && r.At < drain:
+		case claim && attr(r, "holder") == old.Holder() && r.At < drain:
 			k = attr(r, "slot")
 		case r.Node == store && r.Kind == kindSlot && attr(r, "op") == "release" && attr(r, "holder") == old.Holder() &&
 			released < 0:
@@ -473,14 +478,17 @@ func handoverErr(recs []kernel.Record, store kernel.NodeID, old, rep *world.Memb
 				return 0, fmt.Errorf("%s exited at %s with cause %q, want drain after it released its slot", old.Name, r.At, attr(r, "cause"))
 			}
 			exited = true
-		case claimed && attr(r, "holder") == rep.Holder():
-			if !exited || attr(r, "slot") != k {
-				return 0, fmt.Errorf("%s claimed slot %s at %s, want slot %q after %s released it and exited", rep.Name, attr(r, "slot"), r.At, k, old.Name)
+		case claim && attr(r, "holder") == rep.Holder() && !claimed:
+			if released < 0 || attr(r, "slot") != k {
+				return 0, fmt.Errorf("%s claimed slot %s at %s, want slot %q after %s released it", rep.Name, attr(r, "slot"), r.At, k, old.Name)
 			}
-			return strconv.Atoi(k)
+			claimed = true
 		}
 	}
-	return 0, fmt.Errorf("%s never claimed %s's slot %q (released at %s, exited %v)", rep.Name, old.Name, k, released, exited)
+	if !exited || !claimed {
+		return 0, fmt.Errorf("%s never claimed %s's slot %q (released at %s, exited %v, claimed %v)", rep.Name, old.Name, k, released, exited, claimed)
+	}
+	return strconv.Atoi(k)
 }
 
 // standbyViewErr checks AT-SIM-19's standby clause for the replacement rep, activated at

@@ -1151,8 +1151,9 @@ func TestATMCH31StandbyClaimsOnTheCadence(t *testing.T) {
 	slotsAre(checks, 1, 7, -1)
 	slotsAre(checks, 8, 9, 0)
 	runCase(t, "AT-MCH-31", checks)
-	if n := countActions[core.ClaimSlot](mc.Get("AT-MCH-31")); n != 2 {
-		t.Errorf("the case returns %d ClaimSlots, want 2", n)
+	// Two on the cadence, at @0.2 and @2.2, and one at @3 for the view that frees slot 0.
+	if n := countActions[core.ClaimSlot](mc.Get("AT-MCH-31")); n != 3 {
+		t.Errorf("the case returns %d ClaimSlots, want 3", n)
 	}
 }
 
@@ -3926,6 +3927,7 @@ func TestNoReleaseBeforeRunStoppedOnAnyWalk(t *testing.T) {
 		{"step after the session closed", closedSteps},
 		{"SessionClosed before closing", earlyClosed},
 		{"ClaimSlot", slots.claimsSent},
+		{"ClaimSlot brought forward by a view that frees a slot", slots.freedClaims},
 		{"claim answer taken", slots.claimsTaken},
 		{"slot adopted from a view", slots.adoptions},
 		{"slot given back", slots.giveBacks},

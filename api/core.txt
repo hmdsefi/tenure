@@ -373,13 +373,14 @@ func (m *Machine) Step(in Input) []Action
     told to stop. Later steps return no action but a Wake, until every shard is
     idle and Status reports Done.
 
-    In a view with slots the machine claims a slot every RetryPeriod while it
-    holds none, and runs only the shards of the slot it holds. It holds at most
-    one: it adopts the lowest slot a view lists for its holder and gives back
-    any other it finds it holds, with a ReleaseSlot repeated every RetryPeriod
-    until a SlotReleased answers it. A view that gives the held slot to another
-    holder ends it, and the slot's runs stop as lost and are released once
-    they return. A slot the view retires, or the slot of a draining member,
+    In a view with slots the machine claims a slot every RetryPeriod while
+    it holds none, and at once when a view shows a slot vacant that the views
+    before it did not, and runs only the shards of the slot it holds. It holds
+    at most one: it adopts the lowest slot a view lists for its holder and
+    gives back any other it finds it holds, with a ReleaseSlot repeated every
+    RetryPeriod until a SlotReleased answers it. A view that gives the held slot
+    to another holder ends it, and the slot's runs stop as lost and are released
+    once they return. A slot the view retires, or the slot of a draining member,
     is released once every shard is idle or has a stuck run.
 
     A slot the views have shown vacant for SlotGrace, by the machine's own
