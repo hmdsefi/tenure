@@ -14,9 +14,11 @@
 //
 // Join starts memberlist with the member's ID as its node name, listening on BindAddr, and joins
 // the cluster through Seeds, trying again every RetryInterval until a seed answers or the
-// context ends. A member whose Seeds list no address but its own founds a new cluster, so every
-// member of a cluster can be given the same Seeds. Join returns once the member is in its own
-// view.
+// context ends. Each attempt resolves the host names among Seeds and contacts every address at
+// once, so an address that does not answer, such as that of a member whose host is gone, holds
+// Join back by at most memberlist's ProbeTimeout once another address has answered. A member
+// whose Seeds list no address but its own founds a new cluster, so every member of a cluster can
+// be given the same Seeds. Join returns once the member is in its own view.
 //
 // A view lists the members that memberlist knows to be alive or suspects of failure, sorted by
 // ID, with no slots. A member that fails leaves the views once memberlist declares it dead. A
