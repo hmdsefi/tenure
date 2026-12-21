@@ -26,10 +26,11 @@ import (
 // LeaseDuration on its own monotonic clock. A renewal that lands while such a takeover is in
 // flight can keep the session live although the shard is taken; Confirm shows such a takeover.
 //
-// Every method here and in SlotStore, SlotWatcher and Watcher returns ctx.Err() itself, and changes nothing,
-// when ctx is already done at the call. It then checks its arguments in parameter order, with
-// errors of the store's own; then, if it needs the live session of holder, returns
-// ErrSessionLost when that session is not live; and only then returns a *HeldError or ErrNoSlot.
+// Every method here and in SlotStore, SlotWatcher and Watcher returns ctx.Err() itself, and
+// changes nothing, when ctx is already done at the call. It then checks its arguments in
+// parameter order, with errors of the store's own; then, if it needs the live session of holder,
+// returns ErrSessionLost when that session is not live; and only then returns a *HeldError or
+// ErrNoSlot.
 // The argument checks reject at least an empty holder or space, a holder or space that contains a
 // zero byte, a space that contains "/", a negative shard or slot, a term of 0 and a negative slot
 // count; a store may reject more, such as names its backend cannot hold. A call that fails an
