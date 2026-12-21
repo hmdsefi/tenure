@@ -1,0 +1,39 @@
+diff --git a/common/membership/tenure/resolver.go b/common/membership/tenure/resolver.go
+index e8791d5c2..21c343602 100644
+--- a/common/membership/tenure/resolver.go
++++ b/common/membership/tenure/resolver.go
+@@ -7,32 +7,33 @@ import (
+ 	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/hmdsefi/tenure/core"
+ 	"github.com/hmdsefi/tenure/core/ringcompat"
+ 	"go.temporal.io/server/common/log"
+ 	"go.temporal.io/server/common/log/tag"
+ 	"go.temporal.io/server/common/membership"
++	"go.temporal.io/server/common/membership/tenurebench"
+ 	"go.temporal.io/server/common/primitives"
+ )
+ 
+ const (
+ 	// minRefreshInterval is how long after a refresh a requested or periodic refresh is
+ 	// skipped, as in Ringpop's resolver.
+ 	minRefreshInterval = 4 * time.Second
+ 	// defaultRefreshInterval is the period of the periodic refresh, as in Ringpop's resolver.
+ 	defaultRefreshInterval = 10 * time.Second
+ )
+ 
+ var (
+ 	// refreshed is called once at the end of every refresh of a resolver, with the service and
+ 	// the sorted addresses of its host set. It does nothing here; benchmark instrumentation
+ 	// replaces it.
+-	refreshed = func(service string, addrs []string) {}
++	refreshed = tenurebench.Ring
+ 
+ 	// newPlacement builds the placement of one refresh over the host set. Tests replace it to
+ 	// count constructions.
+ 	newPlacement = func(placement string, replicaPoints int, hosts []core.Member) core.Placement {
+ 		if placement == placementRingcompat {
+ 			return ringcompat.New(replicaPoints, hosts)
+ 		}
+ 		return core.NewRendezvous(hosts)
