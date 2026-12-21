@@ -24,8 +24,9 @@ import (
 //     lane, unless the internal context was done when the call returned (KeepAlive failures
 //     reach step as SessionFailed with Err), for a failed CloseSession
 //     of Start's cleanup, for each failed Holdings call of a resync (op "Holdings" and the space),
-//     and for each failed WatchHolders call or closed store watch (op "WatchHolders", with
-//     errStoreWatchEnded for a closed channel);
+//     for each failed WatchHolders call or closed store watch (op "WatchHolders", with
+//     errStoreWatchEnded for a closed channel), and for each failed WatchSlots call or closed
+//     slot watch (op "WatchSlots", with errSlotWatchEnded for a closed channel);
 //   - newIncarnation, when the loop starts a new incarnation after a lost session (RUN-180), with
 //     the previous holder: the node's holder is already the new one, and the new incarnation has
 //     made no call and taken no step yet;

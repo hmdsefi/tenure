@@ -57,6 +57,8 @@ var mutants = []struct {
 	{"watch-drop", "every second watch value is dropped", []string{"Watch/Order"}},
 	{"watch-no-close", "a watch channel stays open when its context ends", []string{"Watch/Cancel"}},
 	{"watch-one", "only the first watch channel receives", []string{"Watch/Multiple"}},
+	{"slotwatch-release", "a ReleaseSlot sends no slot watch value", []string{"SlotWatch/Release"}},
+	{"slotwatch-no-close", "a slot watch channel stays open when its context ends", []string{"SlotWatch/Cancel"}},
 	{"ctx-ignored", "every method ignores a done context", []string{"Context/Canceled"}},
 	{"args-unchecked", "a negative shard is accepted", []string{"Args/Invalid"}},
 }
@@ -146,7 +148,7 @@ func TestMutants(t *testing.T) {
 	}
 }
 
-// mutant is a test-only tenure.Store, tenure.SlotStore and tenure.Watcher that follows
+// mutant is a test-only tenure.Store, tenure.SlotStore, tenure.SlotWatcher and tenure.Watcher that follows
 // memstore's rules except for one defect, chosen by name. Every access is under mu, also in the
 // racy defect, so a run fails on cases rather than on race reports.
 type mutant struct {
@@ -163,6 +165,7 @@ type mutant struct {
 	slots    map[int]string
 	count    int
 	watchers []*mutWatcher
+	slotChs  []chan struct{}
 }
 
 type mutSession struct {
@@ -373,6 +376,7 @@ func (s *mutant) CloseSession(ctx context.Context, holder string) error {
 	for slot, h := range s.slots {
 		if h == holder {
 			delete(s.slots, slot)
+			s.slotsWritten()
 		}
 	}
 	return nil
@@ -443,6 +447,7 @@ func (s *mutant) ClaimSlot(ctx context.Context, holder string) (int, error) {
 		_, taken := s.slots[slot]
 		if sticky := taken && s.is("slot-sticky"); s.slotFree(slot, now) && !sticky {
 			s.slots[slot] = holder
+			s.slotsWritten()
 			return slot, nil
 		}
 	}
@@ -462,8 +467,11 @@ func (s *mutant) ReleaseSlot(ctx context.Context, holder string, slot int) error
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.slots[slot] == holder {
+	if h, ok := s.slots[slot]; ok && h == holder {
 		delete(s.slots, slot)
+		if !s.is("slotwatch-release") {
+			s.slotsWritten()
+		}
 	}
 	return nil
 }
@@ -499,7 +507,40 @@ func (s *mutant) SetSlots(ctx context.Context, count int) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.count = count
+	s.slotsWritten()
 	return nil
+}
+
+func (s *mutant) WatchSlots(ctx context.Context) (<-chan struct{}, error) {
+	if err := s.ctxErr(ctx); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ch := make(chan struct{}, 1)
+	s.slotChs = append(s.slotChs, ch)
+	if !s.is("slotwatch-no-close") {
+		context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if i := slices.Index(s.slotChs, ch); i >= 0 {
+				s.slotChs = slices.Delete(s.slotChs, i, i+1)
+				close(ch)
+			}
+		})
+	}
+	return ch, nil
+}
+
+// slotsWritten sends a value to every slot watch channel that holds none.
+func (s *mutant) slotsWritten() {
+	for _, ch := range s.slotChs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (s *mutant) WatchHolders(ctx context.Context) (<-chan tenure.Holding, error) {

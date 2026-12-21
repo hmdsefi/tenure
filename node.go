@@ -215,6 +215,9 @@ func (n *Node) openSession(ctx context.Context) error {
 	n.wg.Go(func() { n.lp.run(steps, started) })
 	if slots {
 		n.wg.Go(func() { n.refresh.run(readAt) })
+		if w, ok := ss.(SlotWatcher); ok {
+			n.wg.Go(func() { n.watchSlots(w) })
+		}
 	}
 	if len(n.cfg.Spaces) > 0 {
 		n.wg.Go(n.resyncHolders)

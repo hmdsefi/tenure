@@ -95,8 +95,8 @@ func TestChildHiddenInterfaces(t *testing.T) {
 // TestATSTO26HiddenInterfaces: AT-STO-26 (steps written from the text of issue #42). When Store
 // or the peer implements only tenure.Store, the cases that need neither tenure.Watcher nor
 // tenure.SlotStore pass, the Slots/* cases skip with "storetest: store does not implement
-// tenure.SlotStore" and the Watch/* cases with "storetest: store does not implement
-// tenure.Watcher".
+// tenure.SlotStore", as do the SlotWatch/* cases, and the Watch/* cases with "storetest: store
+// does not implement tenure.Watcher".
 func TestATSTO26HiddenInterfaces(t *testing.T) {
 	r := runChild(t, "^TestChildHiddenInterfaces$")
 	if r.failed {
@@ -105,7 +105,7 @@ func TestATSTO26HiddenInterfaces(t *testing.T) {
 	skips := make(map[string]string)
 	for _, name := range caseNames {
 		switch {
-		case strings.HasPrefix(name, "Slots/"):
+		case strings.HasPrefix(name, "Slots/"), strings.HasPrefix(name, "SlotWatch/"):
 			skips[name] = skipSlots
 		case strings.HasPrefix(name, "Watch/"):
 			skips[name] = skipWatch

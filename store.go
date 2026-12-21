@@ -26,7 +26,7 @@ import (
 // LeaseDuration on its own monotonic clock. A renewal that lands while such a takeover is in
 // flight can keep the session live although the shard is taken; Confirm shows such a takeover.
 //
-// Every method here and in SlotStore and Watcher returns ctx.Err() itself, and changes nothing,
+// Every method here and in SlotStore, SlotWatcher and Watcher returns ctx.Err() itself, and changes nothing,
 // when ctx is already done at the call. It then checks its arguments in parameter order, with
 // errors of the store's own; then, if it needs the live session of holder, returns
 // ErrSessionLost when that session is not live; and only then returns a *HeldError or ErrNoSlot.
@@ -102,6 +102,22 @@ type SlotStore interface {
 	// SetSlots sets the slot count. It changes no slot record, so the holder of a slot at or above
 	// the new count keeps it until the slot is released or the holder's session is closed.
 	SetSlots(ctx context.Context, count int) error
+}
+
+// SlotWatcher is implemented by a SlotStore that reports changes to its slot data. A node whose
+// store is a SlotWatcher reads the slots again as soon as they change, so that a released slot
+// finds its next holder, and the other members route to it, without waiting for the next
+// periodic read.
+type SlotWatcher interface {
+	// WatchSlots returns a channel that receives a value after each write to a slot record or to
+	// the slot count committed after WatchSlots returns, such as a claim that takes a slot, a
+	// ReleaseSlot or CloseSession that clears one, and a SetSlots. A Slots call made after the
+	// value is received shows that write, or a later state. Several writes may share one value,
+	// and a value may come with no change, so the channel needs no more than a buffer of one. A
+	// slot whose holder's session ends by time alone, with no write, need not send a value. When
+	// the store cannot deliver a value for every such write, it closes the channel instead. The
+	// channel is closed once ctx is done.
+	WatchSlots(ctx context.Context) (<-chan struct{}, error)
 }
 
 // Watcher is implemented by a Store that reports changes to its shard records.

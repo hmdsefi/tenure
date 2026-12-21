@@ -31,8 +31,8 @@
 // Advance and never sleep, so a store whose clock the test controls runs the suite in a moment.
 // A fixture without Advance runs in real time: the cases sleep, so keep Timing short; its
 // LeaseDuration may be at most 10s. Cases that need something the fixture or the store lacks,
-// such as Advance, SetWall, DeleteRecord, Peer, tenure.SlotStore or tenure.Watcher, skip and say
-// what is missing.
+// such as Advance, SetWall, DeleteRecord, Peer, tenure.SlotStore, tenure.SlotWatcher or
+// tenure.Watcher, skip and say what is missing.
 //
 // When Peer is set, the cases act as several clients of one backend: holders with an even member
 // number call through the store Peer returned, all others through Store. In real time a peer may
@@ -126,6 +126,7 @@ const (
 	needPeer
 	needSlots
 	needWatch
+	needSlotWatch
 )
 
 // testCase is one entry of the case table.
@@ -199,6 +200,12 @@ var cases = []testCase{
 	{"Watch/Cancel", needWatch, watchCancel},
 	{"Watch/Canceled", needWatch, watchCanceled},
 	{"Watch/Multiple", needWatch, watchMultiple},
+	{"SlotWatch/Claim", needSlots | needSlotWatch, slotWatchClaim},
+	{"SlotWatch/Release", needSlots | needSlotWatch, slotWatchRelease},
+	{"SlotWatch/CloseSession", needSlots | needSlotWatch, slotWatchCloseSession},
+	{"SlotWatch/Count", needSlots | needSlotWatch, slotWatchCount},
+	{"SlotWatch/Cancel", needSlots | needSlotWatch, slotWatchCancel},
+	{"SlotWatch/Canceled", needSlots | needSlotWatch, slotWatchCanceled},
 	{"Context/Canceled", 0, contextCanceled},
 	{"Args/Invalid", 0, argsInvalid},
 }
@@ -253,6 +260,8 @@ func checkNeeds(t *testing.T, f Fixture, peer tenure.Store, n needs) {
 		t.Skip("storetest: store does not implement tenure.SlotStore")
 	case n&needWatch != 0 && !watch:
 		t.Skip("storetest: store does not implement tenure.Watcher")
+	case n&needSlotWatch != 0 && !slotWatchStores(f.Store, peer):
+		t.Skip("storetest: store does not implement tenure.SlotWatcher")
 	}
 }
 

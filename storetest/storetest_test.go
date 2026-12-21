@@ -82,6 +82,12 @@ var caseNames = []string{
 	"Watch/Cancel",
 	"Watch/Canceled",
 	"Watch/Multiple",
+	"SlotWatch/Claim",
+	"SlotWatch/Release",
+	"SlotWatch/CloseSession",
+	"SlotWatch/Count",
+	"SlotWatch/Cancel",
+	"SlotWatch/Canceled",
 	"Context/Canceled",
 	"Args/Invalid",
 }
