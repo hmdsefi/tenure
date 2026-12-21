@@ -6,6 +6,8 @@
 // Usage:
 //
 //	go run ./cmd/benchreport <dir>...
+//	go run ./cmd/benchreport budget <baseline micro.txt> <new micro.txt> <budgets.json>
+//	go run ./cmd/benchreport new-budgets <baseline micro.txt> <time ratio>
 //
 // A result set is a directory named <YYYY-MM-DD>-<env>-<label>, where env is e1 (micro
 // benchmarks), e2 (placement statistics), e3 (Kubernetes) or e4 (Temporal) and label is made of
@@ -14,6 +16,14 @@
 // the comparisons, a section "Where tenure loses" with every measure on which tenure did worse
 // than what it is compared with, and the method. The summary depends only on the other files of
 // the set, so running benchreport again on a committed set changes nothing.
+//
+// "benchreport budget" compares a new run of the micro benchmarks with the baseline and exits 1 when
+// a benchmark is over its budget: when its median time is more than time_ratio times the
+// baseline's, with p < 0.05, or its median allocations or bytes per operation are more than allocs
+// or bytes. budgets.json maps names of benchmarks, without the GOMAXPROCS suffix, to objects with
+// these three keys, each optional. It prints every benchmark of the run with its difference;
+// those without a budget never fail. "benchreport new-budgets" prints a budgets.json for a
+// baseline.
 package main
 
 import (
@@ -25,18 +35,25 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
 // run runs the command with args and returns its exit status.
-func run(args []string, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: benchreport <dir>...")
+		_, _ = fmt.Fprintln(stderr, "usage: benchreport <dir>...\n"+strings.Replace(budgetUsage, "usage:", "      ", 1))
 		return 2
+	}
+	switch args[0] {
+	case "budget":
+		return runBudget(args[1:], stdout, stderr)
+	case "new-budgets":
+		return runNewBudgets(args[1:], stdout, stderr)
 	}
 	for _, dir := range args {
 		if err := report(dir); err != nil {
