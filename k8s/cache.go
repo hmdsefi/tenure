@@ -120,6 +120,8 @@ type leaseCache struct {
 	gone map[string]types.UID
 	// holders are the run's WatchHolders channels (holders.go).
 	holders holderWatches
+	// slots are the run's WatchSlots channels (slotwatch.go).
+	slots slotWatches
 
 	// equalOnly is set for a watch-only Adapter: observe compares resourceVersions for equality
 	// only (watchonly_fresh.go).
@@ -217,6 +219,7 @@ func (a *Adapter) startInformer(ctx context.Context, c *leaseCache) *informerRun
 		c.observe(l)
 		a.delivered(c, l)
 		a.holderEvent(c, asLease(old), l, false, false)
+		a.slotEvent(c, asLease(old), l, false)
 		a.viewsChanged()
 	}
 	reg, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
@@ -233,6 +236,7 @@ func (a *Adapter) startInformer(ctx context.Context, c *leaseCache) *informerRun
 			_, gap := obj.(cache.DeletedFinalStateUnknown)
 			c.forget(asLease(obj), gap)
 			a.holderEvent(c, nil, asLease(obj), true, gap)
+			a.slotEvent(c, nil, asLease(obj), true)
 			a.viewsChanged()
 		},
 	})

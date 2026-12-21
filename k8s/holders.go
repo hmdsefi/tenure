@@ -276,6 +276,7 @@ func (a *Adapter) leaseInformer(c *leaseCache, failed func()) cache.SharedIndexI
 		ListWithContextFunc: func(ctx context.Context, o metav1.ListOptions) (runtime.Object, error) {
 			o.LabelSelector = selector
 			c.holders.closeAll()
+			defer c.slots.signal()
 			defer c.holders.closeAll()
 			return leases.List(ctx, o)
 		},
@@ -289,7 +290,10 @@ func (a *Adapter) leaseInformer(c *leaseCache, failed func()) cache.SharedIndexI
 			if err != nil {
 				return nil, err
 			}
-			return newListedWatch(w, c.holders.closeAll), nil
+			return newListedWatch(w, func() {
+				c.holders.closeAll()
+				c.slots.signal()
+			}), nil
 		},
 	}
 	informer := cache.NewSharedIndexInformerWithOptions(cache.ToListWatcherWithWatchListSemantics(lw, a.client),
@@ -297,6 +301,7 @@ func (a *Adapter) leaseInformer(c *leaseCache, failed func()) cache.SharedIndexI
 	err := informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
 		cache.DefaultWatchErrorHandler(ctx, r, err)
 		c.holders.closeAll()
+		c.slots.signal()
 		failed()
 	})
 	if err != nil {
