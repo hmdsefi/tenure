@@ -53,6 +53,9 @@ const (
 	APIServerHeader = "unix_nano,window,edge,count"
 )
 
+// ProbeInterval is the time between two probes of one shard.
+const ProbeInterval = 100 * time.Millisecond
+
 // Repetitions is the number of times every experiment runs.
 const Repetitions = 5
 

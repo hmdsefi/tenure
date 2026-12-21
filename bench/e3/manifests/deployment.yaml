@@ -1,0 +1,63 @@
+# benchsvc as a Deployment. A rolling update starts a new pod before it stops an old one. run.sh
+# fills in the image, the shards and the slots, and scales it up from 0 after the idle window.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: benchsvc
+spec:
+  replicas: 0
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: benchsvc
+  template:
+    metadata:
+      labels:
+        app: benchsvc
+    spec:
+      serviceAccountName: benchsvc
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        tenure-bench: service
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: benchsvc
+      containers:
+        - name: benchsvc
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/benchsvc", "-shards", "__SHARDS__", "-slots", "__SLOTS__", "-crash=__CRASH__"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+          readinessProbe:
+            httpGet:
+              path: /clock
+              port: http
+            periodSeconds: 1
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true

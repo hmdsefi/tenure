@@ -1,0 +1,66 @@
+# A pod on every node for benchsvc, so that no pull of the image falls into a run.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: image
+spec:
+  selector:
+    matchLabels:
+      app: image
+  template:
+    metadata:
+      labels:
+        app: image
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector:
+        tenure-bench: service
+      containers:
+        - name: image
+          image: __IMAGE__
+          imagePullPolicy: IfNotPresent
+          command: ["/collect", "clock"]
+---
+# prober and collect in one pod, on a node without benchsvc pods, sharing the directory of the run's
+# files. run.sh fills in the image and the arguments.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: driver
+spec:
+  serviceAccountName: driver
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 5
+  nodeSelector:
+    tenure-bench: driver
+  securityContext:
+    fsGroup: 65532
+  volumes:
+    - name: out
+      emptyDir: {}
+  containers:
+    - name: prober
+      image: __IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: ["/prober", "-shards", "__SHARDS__", "-until", "/out/run.json"]
+      env: &env
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+      volumeMounts: &mounts
+        - name: out
+          mountPath: /out
+      securityContext: &security
+        runAsNonRoot: true
+        runAsUser: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+    - name: collect
+      image: __IMAGE__
+      imagePullPolicy: IfNotPresent
+      command: ["/collect", "run", "-experiment", "__EXPERIMENT__", "-repetition", "__REPETITION__",
+                "-shards", "__SHARDS__", "-slots", "__SLOTS__", "-replicas", "__REPLICAS__", "-workload", "__WORKLOAD__"]
+      env: *env
+      volumeMounts: *mounts
+      securityContext: *security

@@ -1,0 +1,16 @@
+# The kind cluster for trying the runbook: three nodes for benchsvc and one for prober and collect,
+# as bench/e3/run.sh wants them labelled. All of them share one machine, so the numbers of a run
+# on kind are no results.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: tenure-e3
+nodes:
+  - role: control-plane
+  - role: worker
+    labels: { tenure-bench: service }
+  - role: worker
+    labels: { tenure-bench: service }
+  - role: worker
+    labels: { tenure-bench: service }
+  - role: worker
+    labels: { tenure-bench: driver }
